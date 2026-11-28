@@ -142,7 +142,103 @@ def _as_flag(v):
 
 
 # 生效条件：始终返回 {"type":t,"description":desc}，仅当 req 为真值时该字典额外含 "_req": True。
-def drop_doc_nodes(items, id_of, enabled=False):
+DOC_ALLOW_FILE = "_doc_allow.json"
+_DOC_ALLOW_CACHE = {"key": None, "ids": frozenset()}
+
+
+# 生效条件：cg 有 root 或 root 入参时，读 <root>/_doc_allow.json 的 allow 数组；
+# 按 (path, mtime) 缓存；文件缺失/解析失败/无 allow 键 → 空 frozenset。
+def doc_allow_ids(cg=None, root=None):
+    """「单独放行」白名单：检索面不排除这些 doc_ 节点。
+
+    2026-11-20 使用者裁定：只放行指定文档（首个病例＝智能论原文切片），
+    不按标签推断、不整类开口子——白名单必须是一份可审计的短清单。
+    """
+    base = root or getattr(cg, "root", None) or os.environ.get("MDCG_ROOT") or "."
+    path = os.path.join(base, DOC_ALLOW_FILE)
+    try:
+        st = os.stat(path)
+        # 缓存键用 (mtime_ns, size)：getmtime 秒级精度会让「同一秒内改写」读回旧值
+        # （2026-11-20 实测：改成空 allow 后仍返回上一条白名单）。
+        key = (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return frozenset()
+    if _DOC_ALLOW_CACHE.get("key") == key:
+        return _DOC_ALLOW_CACHE["ids"]
+    ids = frozenset()
+    try:
+        # 注意：本模块**未导入 io**（2026-11-20 实测：用 io.open 抛 NameError，
+        # 被宽 except 吞成空集，白名单静默失效）。此处用内建 open。
+        # except 收窄到数据面异常——NameError/AttributeError 这类编程错误必须暴露。
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        ids = frozenset(str(x) for x in (data.get("allow") or []))
+    except (OSError, ValueError, TypeError):
+        ids = frozenset()
+    _DOC_ALLOW_CACHE["key"] = key
+    _DOC_ALLOW_CACHE["ids"] = ids
+    return ids
+
+
+# 私密域（2026-11-21）：默认**不进检索面**。与 doc_ 同构，但语义相反——
+# doc_ 是"太碎、稀释检索"，私密域是"不该被别的端读到"。
+# 开：env MDCG_INCLUDE_PRIVATE=1 或调用方传 include_private。
+PRIVATE_DOMAIN_TAG = "域:私密"
+
+
+# 生效条件：items 为检索结果列表、tags_of 为取标签的可调用、enabled 为真时，
+# 返回 (保留项, 丢弃数)；命中 PRIVATE_DOMAIN_TAG 的条目被剔除。
+# MDCG_INCLUDE_PRIVATE=1 时整体放行（跨端阅读者自己承担）。
+def drop_private_domain(items, tags_of, enabled=True):
+    if not _as_flag(enabled):
+        return list(items or []), 0
+    if str(os.environ.get("MDCG_INCLUDE_PRIVATE", "")).strip().lower() in ("1", "true", "on"):
+        return list(items or []), 0
+    kept, dropped = [], 0
+    for it in items or []:
+        try:
+            tags = [str(t) for t in (tags_of(it) or ())]
+        except Exception:                     # noqa: BLE001 —— 读面不因取标签失败而炸
+            tags = []
+        if PRIVATE_DOMAIN_TAG in tags:
+            dropped += 1
+            continue
+        kept.append(it)
+    return kept, dropped
+
+
+# 生效条件：it 为检索结果条目时返回其标签；read 的 results 条目把标签放在 it["node"]。
+def _item_tags(cg, it):
+    if isinstance(it, dict) and isinstance(it.get("node"), dict):
+        it = it["node"]
+    return tags_of_item(cg, it)
+
+
+# 生效条件：读面出口统一走这里——先摘私密域，再按 detail 瘦身（slim=False 时不瘦身）。
+def _final_out(out, cg, a, slim=False):
+    include = _as_flag((a or {}).get("include_private"))
+    if isinstance(out, dict):
+        for key in ("pack", "results"):
+            items = out.get(key)
+            if not isinstance(items, list):
+                continue
+            keep, dropped = drop_private_domain(items, lambda it: _item_tags(cg, it),
+                                                enabled=not include)
+            if dropped:
+                out = dict(out)
+                out[key] = keep
+                meta = dict(out.get("meta") or {})
+                meta["private_domain_excluded"] = dropped
+                out["meta"] = meta
+    # issue #1010：瘦身只对**声明了可摘遥测的读面**（read）生效。recall / search 的契约里
+    # 点名要 `meta.bm25`、`provenance`、逐条 id/正文/untrusted/引用字段——把它们的返回体
+    # 也过一遍 keep-list，等于让契约与实现各说一套（test_bm25 / test_p2_mcp 红）。
+    if not slim:
+        return out
+    return _slim_read_out(out, (a or {}).get("detail"))
+
+
+def drop_doc_nodes(items, id_of, enabled=False, allow=None):
     """过滤 doc_ 索引节点（会话日志切片）——**单一判据**，供所有可达路径共用。
 
     issue #653：此前该过滤只活在 cg(op=read) 的非 budget 分支里：
@@ -156,10 +252,14 @@ def drop_doc_nodes(items, id_of, enabled=False):
     enabled = _as_flag(enabled)
     if not enabled:
         return list(items or []), 0
+    allow = allow or ()
     kept, dropped = [], 0
     for it in items or []:
         nid = str(id_of(it) or "")
-        if nid.startswith("doc_"):
+        # 2026-11-20 使用者裁定：**单独放行**指定文档（理论原文类）。
+        # 判据收敛在库根 _doc_allow.json（显式 id 白名单），不按标签推断——
+        # 白名单是可审计的短清单；标签会被误打，推断会开口子。
+        if nid.startswith("doc_") and nid not in allow:
             dropped += 1
             continue
         kept.append(it)
@@ -367,7 +467,7 @@ TOOLS = [
                           k=_p("integer", "候选上限"), context=_p("object", "当前情境条件空间"),
                           include_work=_p("boolean", "是否含工具输出/命令/编辑（默认否）"),
                           fuzzy=_p("boolean", "启用第 5 路模糊召回（分级隶属度，默认否）"),
-                          bm25=_p("boolean", "用 BM25 倒排词频评分替换词法路（默认否；仍经可见性与门控）"),
+                          bm25=_p("boolean", "用 BM25 倒排词频评分替换词法路（缺省按查询脚本自适应：纯英文走 bm25、含汉字走 lexical；显式 true/false 强制覆盖。仍经可见性与门控）"),
                          semantic=_p("boolean", "启用第 6 路条件空间结构化匹配"
                                                "（白箱语义路：CCG 生效条件 + condition_space "
                                                "四槽，不适用条件命中即剔除；默认否）"),
@@ -406,7 +506,10 @@ TOOLS = [
                                               "fuzzy=true 时缺省 max——实测 sum 会低估"
                                               "「只有模糊路捞到」的目标，self@1 −10.1%；"
                                               "因果路（causal，缺省开）同为单路独有召回型，"
-                                              "故一并缺省 max")),
+                                              "故一并缺省 max"
+                                              "｜union（配额并集：每路取前 q 按名次交错，"
+                                              "29 条候选 / 22 题实测 86.4% > 加权 RRF 77.3%；"
+                                              "候选池 >200 自动回退 RRF，meta.union 报账）")),
     },
     {
         "name": "mdcg_search",
@@ -902,6 +1005,9 @@ KERNEL_TOOLS = [
                              "receipt（回执审计：命令与预期输出）；"
                              "非法值库层报错（fail-closed）"),
             budget_tokens=_p("integer", "read 的 token 预算"),
+            detail=_p("string", "read 返回体详略（issue #997）：缺省瘦身（摘掉 bm25/path_fingerprint"
+                                "等调试块与评分字段，正文不动）；传 full 取全量（排查命中时用）；"
+                                "env MDCG_READ_SLIM=0 可全局关闭瘦身"),
                           # issue #722：工具面缺省 false=放宽（库面默认严格）。
                           strict_conditions=_p("boolean", "条件闸门严格度（**缺省 false=放宽**："
                                                          "生效条件未在情境确认时仍标 usable，但 state 保持"
@@ -1389,6 +1495,77 @@ def _k_warning(k):
 #     枚举面与改动前一致（一律 null）。空串 `""` 是 #274 裁定的显式
 #     node_missing 形态，不按格式非法处理（M2-B8/N3b 钉住）。要带原因取值
 #     仍用 `get`（not_found + readable_sensitivities）。
+# 读面瘦身（issue #997）：把调试/遥测块与评分字段摘掉，正文一字不动。
+# 关法与例外：MDCG_READ_SLIM=0 全局关闭；detail="full" 单次取全量。
+# 为什么保留 detail="full" 而不是只留 env：排查「为什么这条没命中」要看 path_fingerprint，
+# 只给 env 等于让人为了看一眼去改全局状态。
+# issue #1010：`skipped` 是 read(pack) 形态的**契约必填**（protocol.py 的 required 里点了名），
+# 曾与遥测块一起被摘 ⇒ test_protocol B7 红。契约字段一律不进摘除表，瘦身只摘**调试/遥测**。
+# issue #1011 附带（2026-11-22 全量门禁实测）：`bm25` 曾进这张表 ⇒ `test_bm25` 的 stdio 用例红在
+# `packed["meta"]["bm25"]` KeyError（`test_bm25.py:229`，同一用例不带 budget_tokens 的 id=2 却是绿的）。
+# 判据与 #1010 的契约字段同一条：**谁被既有守卫钉住，谁就不进摘除表**——bm25 诊断块是「这条路真跑了、
+# 真 hydration 到 N 条」的唯一可观测证据，几行数字不值当拿掉判别力。
+_READ_SLIM_DROP_TOP = ("path_fingerprint", "provenance",
+                       "timeline_groups", "paths", "path_truncation")
+_READ_SLIM_DROP_META = ("path_fingerprint", "provenance", "paths", "path_truncation")
+_READ_SLIM_KEEP_FM = ("layer", "tags", "importance", "created_at",
+                      "verification_state", "sensitivity", "protected")
+# issue #1010：白名单曾漏掉**契约/安全字段**（untrusted 安全标记、excerpt 摘录元数据、
+# ref/ref_kind 引用、usable/relaxed/code 严格条件回执、metadata/provenance 出处）⇒ 9 项守护
+# 测试红。判据不是「猜字段」而是「谁在契约/安全面被点名」，故按来源分组列出。
+_READ_SLIM_KEEP_ITEM = ("id", "content", "state", "score", "tokens", "verification_state",
+                        "truncated", "next_offset", "note", "reason",
+                        # 安全标记（test_untrusted_enforcement U3：透出 untrusted=True）
+                        "untrusted", "sensitivity",
+                        # 摘录与出处（test_query_excerpt / test_p2_mcp）
+                        "excerpt", "metadata", "provenance", "created_at_date", "content_dated",
+                        # 引用面（test_p28_refcheck）
+                        "ref", "ref_kind",
+                        # 严格条件回执（test_issue722）
+                        "usable", "relaxed", "code", "hint",
+                        # 命中理由与族别（判读面常用）
+                        "family", "layer", "tags")
+
+
+# 生效条件：out 为 read 面返回体、detail 为调用方 detail 参数时，返回瘦身后的副本；
+# detail="full" 或 MDCG_READ_SLIM 关闭时原样返回（同一对象，不改调用方语义）。
+def _slim_read_out(out, detail=None):
+    if str(detail or "").strip().lower() == "full":
+        return out
+    if str(os.environ.get("MDCG_READ_SLIM", "1")).strip().lower() in ("0", "false", "off"):
+        return out
+    if not isinstance(out, dict):
+        return out
+    slim = {k: v for k, v in out.items() if k not in _READ_SLIM_DROP_TOP}
+    if isinstance(slim.get("meta"), dict):
+        slim["meta"] = {k: v for k, v in slim["meta"].items() if k not in _READ_SLIM_DROP_META}
+    for key in ("pack", "results"):
+        items = slim.get(key)
+        if not isinstance(items, list):
+            continue
+        trimmed = []
+        for it in items:
+            if not isinstance(it, dict):
+                trimmed.append(it)
+                continue
+            row = {k: it[k] for k in _READ_SLIM_KEEP_ITEM if k in it}
+            node = it.get("node")
+            if isinstance(node, dict):
+                nn = {k: node[k] for k in ("id", "content", "verification_state") if k in node}
+                fm = node.get("frontmatter")
+                if isinstance(fm, dict):
+                    keep = {k: fm[k] for k in _READ_SLIM_KEEP_FM if k in fm}
+                    if keep:
+                        nn["frontmatter"] = keep
+                for k in ("truncated", "content_lines", "next_offset", "note", "path"):
+                    if k in node:
+                        nn[k] = node[k]
+                row["node"] = nn
+            trimmed.append(row)
+        slim[key] = trimmed
+    return slim
+
+
 def _node_view(node, offset: int = 0):
     if not node:
         return None
@@ -1411,21 +1588,48 @@ def _node_view(node, offset: int = 0):
 # --------------------------------------------------------------------------
 
 # 生效条件：当 cg、a 传入时，按 a.get('action') or 'stats'（空串/None 回退 'stats'）并 strip().lower() 分派：action=stats 返回 cg.protect_stats()；action 为 forgetting 或 forgetting_history 返回 {'records': cg.forgetting_history(limit=int(a.get('limit') or 100))}（a.get('limit') 为 0/空串/None 时回落 100）；action=check 时 node_id 取 a.get('node_id') or ''（空串/None 回落 ''），返回包含 node_id、exists（nid in (cg.index.get('nodes') or {})）、protected、reason、immutable、immutable_reason 的 dict；action=history 返回 {'node_id': nid, 'versions': protect.history(cg, nid)}；action=snapshot 返回 {'node_id': nid, 'snapshot': protect.snapshot(cg, nid)}；action 为 mark 或 protect 时若 cg.principal 非 None 则先调用 cg.principal.require_admin('protect_mark')，再返回 protect.mark(cg, nid, a.get('reason') or '显式保护标记')（reason 空串/None 回落 '显式保护标记'）；其他 action 抛 ValueError；
+def _now_ts():
+    import time as _t
+    return int(_t.time())
+
+
 def _protect_call(cg, a):
     """写保护 / 遗忘留痕的统一入口（cg op=protect 与 mdcg_protect 共用）。"""
     from . import protect
     act = (a.get("action") or "stats").strip().lower()
     nid = a.get("node_id") or ""
     if act == "stats":
-        return cg.protect_stats()
+        # issue #980（2026-11-17）：体检是只读面，但读索引会给出「旧世界的数」——
+        # 先条件重建（ttl=0 判陈旧，pending_dirty>0 时跳过），代价约 1.2s，只在真陈旧时付。
+        _refresh = None
+        if hasattr(cg, "ensure_index_fresh_for_batch"):
+            try:
+                _refresh = cg.ensure_index_fresh_for_batch(reason="protect_stats")
+            except Exception:
+                _refresh = None
+        _st = cg.protect_stats()
+        if _refresh and isinstance(_st, dict):
+            _st["index_refresh"] = _refresh
+        return _st
     if act in ("forgetting", "forgetting_history"):
         return {"records": cg.forgetting_history(limit=int(a.get("limit") or 100))}
     if act == "check":
-        prot, why = protect.is_protected(cg, nid)
-        imm, iwhy = protect.is_immutable(cg, nid)
-        return {"node_id": nid, "exists": nid in (cg.index.get("nodes") or {}),
+        # issue #980 问题 2（2026-11-17）：check 读**盘**，不读索引快照——
+        # 「原文为真源」就不能一边说原文、一边拿内存条目判定。单节点读盘代价可忽略。
+        prot, why = protect.is_protected(cg, nid, fresh=True)
+        imm, iwhy = protect.is_immutable(cg, nid, fresh=True)
+        _e = (cg.index.get("nodes") or {}).get(nid) or {}
+        _fmfile = (cg.get(nid) or {}).get("frontmatter") or {}
+        _ip = _e.get("importance", 0.5)
+        _fp = _fmfile.get("importance", 0.5)
+        _stale = abs(float(_ip or 0) - float(_fp or 0)) > 1e-9
+        return {"node_id": nid, "exists": bool(nid in (cg.index.get("nodes") or {}) or _fmfile),
                 "protected": prot, "reason": why,
-                "immutable": imm, "immutable_reason": iwhy}
+                "immutable": imm, "immutable_reason": iwhy,
+                "source": "file", "as_of": _now_ts(),
+                "index_mismatch": _stale,
+                **({"index_importance": _ip, "file_importance": _fp,
+                   "hint": "磁盘与内存索引不一致：索引未随外部改动更新；本结果以磁盘为准；重建索引走 maintain action=reload"} if _stale else {})}
     if act == "history":
         return {"node_id": nid, "versions": protect.history(cg, nid)}
     if act == "snapshot":
@@ -2042,6 +2246,13 @@ def _scrub_call(cg, a):
     可逆动作（weaken / demote），**永不删节点**；保护节点跳过。
     """
     from . import scrub
+    # issue #980：批量改动前先把索引修好（外部手改 .md 时索引是旧世界）。
+    # 只在实际会改盘的 apply 批次做；体检/预演不付这 1.2s。
+    if bool(a.get("apply")):
+        try:
+            a["_index_refresh"] = cg.ensure_index_fresh_for_batch(reason="scrub")
+        except Exception:
+            pass
     act = (a.get("action") or "sweep").strip().lower()
     ids = a.get("ids")
     if isinstance(ids, str):
@@ -2417,7 +2628,10 @@ def _task_call(cg, a):
 
 
 #: require 词别名：新 op 复用既有 op 词，不给令牌 face 引入新词（对账见 scripts/check_op_table_parity.py）。
-_REQUIRE_ALIAS = {"state_event": "write", "state_view": "read"}
+_REQUIRE_ALIAS = {"state_event": "write", "state_view": "read",
+                   # profiles（重建资料卡）落盘才需写权限；dry_run 缺省只算不写，
+                   # 但权限词按**最严路径**取 write，避免「预览放行、落盘才拒」的分裂。
+                   "profiles": "write"}
 
 # 生效条件：op 取 a.get("op") 转 str 去空白并 lower；缺失时按参数签名回推（含 content→write / query|node_id→read / intent→route；无签名可推时维持 read），op=="help" 在角色闸门之前直通 _help_call；其余 op 先经 cg.principal.require_op(op)（越权即 AccessDenied）再按 alias→内联名→cli 表分派；未识别 op 抛 ValueError；fork：op=="forget" 的**删除**分支走 cg.forget_gated（三档自治批次②：档位判定在既有资格闸之后，变更确认档出变更单且不软删；restore 分支不变），op=="write" 经 writepipe 默认链（链尾 autonomy 档位闸）；
 def _gate_link_signers_file(a):
@@ -2538,6 +2752,485 @@ def _disk_index_count(path: str) -> int:
     return n
 
 
+# 生效条件：a 为写参数 dict；返回 (新参数字典, 降级说明 or None)
+def _layer_gate_apply(a):
+    """知识层准入闸单点（issue #749）：不通过则降级 contextual，并把原因带回执。
+
+    只在 layer=="knowledge" 且未 force_layer 时动作；其余一律原样返回。
+    """
+    if str(a.get("layer") or "") != "knowledge" or a.get("force_layer"):
+        return a, None
+    from . import layer_gate as _lg
+    _ok, _why = _lg.judge(a.get("content") or "")
+    if _ok:
+        return a, None
+    # 默认**劝告模式**：不改变写入结果（显式 knowledge 是调用方意图，专家面不篡改），
+    # 只把「这看起来不像知识」的判据与理由带回执（不静默）。
+    # MDCG_KNOWLEDGE_GATE=enforce 时升级为**强制降级**（需要硬约束的部署自行打开）。
+    if (os.environ.get("MDCG_KNOWLEDGE_GATE") or "").strip().lower() != "enforce":
+        return a, {"from": "knowledge", "to": "knowledge", "mode": "advisory",
+                     "reasons": _why,
+                     "hint": "这看起来不像知识（缺要素或含会话语境）；默认只劝告不改写。"                             "确需入知识层请补齐 CCG 六要素并去掉相对时间指代；"                             "要硬拒/强制降级可设 MDCG_KNOWLEDGE_GATE=enforce"}
+    _b = dict(a)
+    _b["layer"] = "contextual"
+    return _b, {"from": "knowledge", "to": "contextual", "mode": "enforce", "reasons": _why,
+                 "hint": "知识层只收重要的/结论性的/理论的/可验证的/通用的内容；若确属知识，"                         "请补齐 CCG 六要素并去掉相对时间指代，或用 force_layer=true 显式越过"}
+
+#: 热层直答门槛：最强命中得分（层加权后）低于此值则宁可查主库。
+_HOT_MIN_SCORE = 2.0
+
+
+# 生效条件：cg 与 read 参数 a、query q 传入；返回 dict（热层直答）或 None（回落主库）
+def _self_forecast(q, a):
+    """检索前的自我预测（控制论闭环，2026-11-17）。
+
+    预测内容：本次检索能否给出「可用结果」（top 分 ≥ 0.5）。
+    依据（basis）**必须给**：查询长度、是否走专用路（理论/自指）、k 的大小。
+    置信度不是拍脑袋——从这些特征推一个初值，然后在同一轮内被实际结果检验，
+    差额（Brier）就是这一轮的自我修正量。**不跨轮等待外部反馈。**
+    """
+    from . import predict_loop as _pl
+    q = q or ""
+    basis = ["retrieval_heuristics", "query_len=%d" % len(q)]
+    conf = 0.45
+    if len(q) >= 8:
+        conf += 0.10; basis.append("len>=8")
+    if any(w in q for w in ("理论", "智能系统", "元认知", "信任")):
+        conf += 0.15; basis.append("theory_route")
+    if any(w in q for w in ("我", "我们", "约定", "身份")):
+        conf += 0.10; basis.append("self_route")
+    conf = min(0.85, max(0.20, conf))
+    return _pl.make_prediction(basis, "本次检索能给出 top 分 ≥ 0.5 的结果", conf)
+
+
+def _self_resolve(forecast, rows):
+    """同轮内检验预测：命中＝有结果且 top 分 ≥ 0.5。返回 Brier δ 与命中。"""
+    from . import predict_loop as _pl
+    top = 0.0
+    if rows:
+        try:
+            top = float(rows[0][1] if isinstance(rows[0], tuple) else rows[0].get("score") or 0.0)
+        except Exception:
+            top = 0.0
+    return _pl.resolve(forecast, bool(rows) and top >= 0.5)
+
+def _theory_pass(cg, q, k=3):
+    """理论问法专用路（2026-11-17）：只在「理论真源」域内按字面重合度排序。
+
+    为什么单独一路：理论节点只有个位数，而库里 doc_* 切片是几十万级——
+    走融合路会被切片淹没（实测四个理论问法里三个落空或命中切片）。
+    本路不改库层语义：先收窄域（tags 含 理论真源），再在域内用 bigram 重合度排序；
+    域内为空则返回空，由调用方回落原路径（不硬塞）。
+    """
+    # H-4(a) 纪律：从 index 取回的 nodes 先取快照再迭代
+    idx = dict((getattr(cg, "index", {}) or {}).get("nodes") or {})
+    cands = []
+    for nid, e in idx.items():
+        tags = (e or {}).get("tags") or []
+        if isinstance(tags, str):
+            tags = [tags]
+        if "理论真源" in [str(t) for t in tags]:
+            cands.append(nid)
+    if not cands:
+        return [], 0
+
+    def grams(text):
+        t = str(text or "")
+        return {t[i:i + 2] for i in range(max(0, len(t) - 1)) if t[i:i + 2].strip()}
+
+    qg = grams(q)
+    scored = []
+    for nid in cands[:4000]:
+        n = cg.get(nid) or {}
+        fm = n.get("frontmatter") or {}
+        alias = " ".join(str(a) for a in (fm.get("aliases") or []))
+        blob = alias + " " + (n.get("content") or "")[:4000]
+        bg = grams(blob)
+        if not qg or not bg:
+            continue
+        alias_ratio = (len(qg & grams(alias)) / float(len(qg) or 1)) if alias else 0.0
+        body_ratio = len(qg & bg) / float(len(qg) or 1)
+        # 别名命中权重 3 倍：别名就是「这句话该怎么问」，正文只是佐证。
+        score = 3.0 * alias_ratio + body_ratio
+        if score > 0:
+            scored.append((score, nid, n))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    out = []
+    for score, nid, n in scored[:max(1, int(k))]:
+        # 下游输出体在 usable 存在时会连带读 relaxed/code——三键必须齐，缺一即 KeyError。
+        qual = {"state": "theoretical", "reason": "理论真源域内命中",
+                "usable": True, "relaxed": False, "code": None}
+        out.append((n, round(score, 4), qual))
+    return out, len(cands)
+
+def _time_intent_boost(res, q):
+    """时间意图重排（2026-11-17）：问「什么时候/何时/哪一年」时，按日期 + 实体词命中加权。
+
+    起因（第 4 条取证）：检索『什么时候立的约定』→ 人物树主干 persona_trunk_* 未进 top3。
+    相似度对「何时」不敏感：实体词在主干里出现少，而日期才是答案本体。
+    做法：去掉时间词后取 2-gram 作实体词，命中 +0.2/个（上限 0.6）；正文含日期 +0.4。
+    返回 (res, boosted)；boosted=0 时调用方不写 meta（不制造「生效了」的假信号）。
+    """
+    TIME_WORDS = ('什么时候', '何时', '哪年', '哪一年', '哪月', '几月', '哪天', '多久', '时间线', '日期')
+    if not any(w in (q or '') for w in TIME_WORDS) or not res:
+        return res, 0
+    import re as _re
+    date_rx = _re.compile(r'(19|20)\d{2}\s*[-/年]\s*\d{1,2}')
+    core = q or ''
+    for w in TIME_WORDS:
+        core = core.replace(w, ' ')
+    grams = {core[k:k + 2] for k in range(max(0, len(core) - 1))}
+    grams = {gm for gm in grams if gm.strip() and gm.strip('的了吗呢是怎么我们你他她它')}
+    out, boosted = [], 0
+    for item in res:
+        if not isinstance(item, tuple):
+            out.append(item)
+            continue
+        n = item[0] or {}
+        blob = (n.get('content') or '') + ' ' + ' '.join(
+            str(v) for v in ((n.get('frontmatter') or {}).get('aliases') or []))
+        hits = sum(1 for gm in grams if gm in blob)
+        add = (0.4 if date_rx.search(blob) else 0.0) + min(0.6, 0.2 * hits)
+        if add > 0:
+            boosted += 1
+        out.append((item[0], item[1] + add) + tuple(item[2:]))
+    out.sort(key=lambda x: -float(x[1]))
+    return out, boosted
+#: 热层懒建标志（2026-11-17）：PR #983 查出「热层运行时从未被构建」——
+#: `hottier.search` 只 load 不 ensure，全包无 ensure 调用点 ⇒ 恒 available=False，
+#: 于是 read 恒走主库分支，注入面按热层形态取值就永远拿不到（跨会话 knowledge 从未浮现）。
+#: 修法：首次用到热层时**后台建一次**，本轮先走主库（不阻塞），下一轮自然命中。
+#: 2026-11-22（#1002 回归修复）：原实现是**进程级终态位**——建过一次就永远 return False，
+#: 于是热层陈旧后没有任何入口会重建。改成「运行位 + 冷却位」：陈旧可再次触发，但有冷却防抖。
+_HOT_BUILD = {"started": False, "done": False, "error": None,
+              "running": False, "last": 0.0, "builds": 0, "fails": 0}
+_HOT_BUILD_COOLDOWN = 20.0      # 秒：两次重建尝试的最小间隔
+_HOT_STALE_OK = 120.0           # 秒：陈旧但未超此值仍可直答（附 meta.stale=true），后台重建
+                                # 0 = 严格模式（陈旧即回落主库）；env MDCG_HOT_STALE_OK_S 可调
+
+
+def _hot_state(cg):
+    """热层判据单点：返回 (是否存在, 是否新鲜, 热层内容)。
+
+    调用点不许各写一份「只判存在」的版本——#1002 的根因正是如此，is_fresh 的正确判据无人读。
+    热层三份 JSON 合计 ~13 MB、单次 load 实测 ~100 ms，故**只 load 一次**，把结果交给
+    is_fresh / search 复用（实测：各 load 一次会把读路径拖慢一倍）。
+    """
+    try:
+        from . import hottier as _ht
+        h = _ht.load(getattr(cg, "root", "") or "")
+        if not h:
+            return False, False, None
+        try:
+            return True, bool(_ht.is_fresh(cg, hot=h)), h
+        except Exception:
+            return True, False, h
+    except Exception:
+        return False, False, None
+
+
+def _age_of(hot):
+    """热层构建距今秒数。**说不清就返回 inf**，不读盘——用调用方已 load 的 hot。
+
+    built_at 缺失/为 0（旧格式 meta、手工损坏、未来精简字段）时，若直接做减法会得到
+    time.time() ≈ 1.79e9 的有限值：既污染 meta.built_age_s，又让「超宽限」恒真。
+    故显式判非有限与 <=0，一律 inf（= 老到说不清，按最老处理）。
+    """
+    import math
+    import time
+    try:
+        b = float(((hot or {}).get("meta") or {}).get("built_at") or 0.0)
+    except (TypeError, ValueError):
+        return float("inf")
+    if not math.isfinite(b) or b <= 0.0:
+        return float("inf")
+    return max(0.0, time.time() - b)
+
+
+def _hot_stale_ok():
+    """陈旧宽限（秒）。env 优先，缺省 _HOT_STALE_OK。
+
+    非有限值（inf/nan/1e999）与解析失败**一律回落缺省**：float("inf") 不抛异常，
+    若不夹紧，一个环境变量就能把「陈旧超宽限即回落主库」这道闸静默关掉（复审 P0-1 后半）。
+    """
+    import math
+    try:
+        v = float(os.environ.get("MDCG_HOT_STALE_OK_S", _HOT_STALE_OK))
+    except (TypeError, ValueError):
+        return _HOT_STALE_OK
+    if not math.isfinite(v) or v < 0:
+        return _HOT_STALE_OK
+    return v
+
+
+def _ensure_hot_async(cg):
+    """后台构建热层（可重入：陈旧会再次触发；冷却期与运行中不重复）。
+
+    返回是否本次启动了构建。hottier.ensure 自己判新鲜，故这里不 force。
+    """
+    import threading
+    import time
+    if _HOT_BUILD["running"]:
+        return False
+    now = time.time()
+    try:
+        if now - float(_HOT_BUILD["last"] or 0.0) < _HOT_BUILD_COOLDOWN:
+            return False
+    except (TypeError, ValueError):
+        pass
+    _HOT_BUILD["last"] = now
+    _HOT_BUILD["running"] = True
+    _HOT_BUILD["done"] = False          # 新一轮启动即失效旧 done，否则 wait 会读到残留态
+    _HOT_BUILD["started"] = True
+    def _job():
+        try:
+            from . import hottier as _ht
+            _ht.ensure(cg)
+            _HOT_BUILD["done"] = True
+            _HOT_BUILD["builds"] = int(_HOT_BUILD.get("builds") or 0) + 1
+            _HOT_BUILD["fails"] = 0          # 成功即清零
+            _HOT_BUILD["error"] = None
+        except Exception as exc:      # noqa: BLE001 —— 热层失败不得影响读路径
+            _HOT_BUILD["error"] = "%s: %s" % (type(exc).__name__, exc)
+            _HOT_BUILD["fails"] = int(_HOT_BUILD.get("fails") or 0) + 1
+        finally:
+            _HOT_BUILD["running"] = False
+    threading.Thread(target=_job, name="mdcg-hot-build", daemon=True).start()
+    return True
+
+
+def _hot_item_allowed(cg, a, nid, rec) -> bool:
+    """热层条目访问与过滤单点（SEC-01）：校验密级/ACL/会话可见性、私密域、层/标签/doc 过滤。"""
+    if not nid or not isinstance(rec, dict):
+        return False
+    from . import hottier as _ht
+    if not _ht._node_visible_for_hot(cg, nid, rec):
+        return False
+    args = a or {}
+    if not _as_flag(args.get("include_private")):
+        if str(os.environ.get("MDCG_INCLUDE_PRIVATE", "")).strip().lower() not in ("1", "true", "on"):
+            _tags = list(rec.get("tags") or [])
+            try:
+                _idx_tags = tags_of_item(cg, {"id": nid, "tags": _tags})
+            except Exception:
+                _idx_tags = _tags
+            if PRIVATE_DOMAIN_TAG in [str(t) for t in (_idx_tags or ())]:
+                return False
+    _layer = args.get("layer")
+    if _layer and str(rec.get("layer") or "") != str(_layer):
+        return False
+    if _as_flag(args.get("exclude_doc", False)):
+        _kept_doc, _ = drop_doc_nodes([{"id": nid}], lambda it: it.get("id"),
+                                      True, allow=doc_allow_ids(cg))
+        if not _kept_doc:
+            return False
+    try:
+        _inc = norm_tags(args.get("include_tags"))
+        _exc = norm_tags(args.get("exclude_tags"))
+    except TypeError:
+        return False
+    if _inc or _exc:
+        _kept_t, _ = filter_by_tags([{"id": nid, "tags": rec.get("tags") or []}],
+                                    lambda it: tags_of_item(cg, it),
+                                    include_tags=_inc, exclude_tags=_exc)
+        if not _kept_t:
+            return False
+    return True
+
+
+def _try_hot_first(cg, a, q):
+    """本地热层优先（2026-11-14 使用者裁定）：够不着才查主库。
+
+    主库一次查询实测 ≈24s；热层 ≈0.15s。agent 每轮要的多是「自我 + 近期 + 高重要度」，
+    正是热层收的三类（self/anchor/近 7 天 contextual/importance≥0.7）。
+    判据宁严勿错：至少一命中且最强分 ≥ _HOT_MIN_SCORE 才直答，否则返回 None 让主库作答。
+    开关：per-call `hot_first=false` 强制主库；`MDCG_HOT_FIRST=0` 全局关。
+    """
+    try:
+        if "hot_first" in a:
+            on = _as_flag(a.get("hot_first"))
+        else:
+            on = os.environ.get("MDCG_HOT_FIRST", "1") not in ("0", "false", "")
+        if not on:
+            return None
+        _hot_only = str(a.get("scope") or "").strip().lower() == "hot"
+        # SEC-01：带层/标签/有效性/排除 doc/条件空间/会话/视图/时间窗/显式 bm25 过滤时绕过热层优先，
+        # 交给主库完整过滤面执行（scope=hot 显式浏览则逐条经 _hot_item_allowed 严格过滤）。
+        if not _hot_only:
+            if (a.get("layer") or a.get("validity") or a.get("include_tags")
+                    or a.get("exclude_tags") or a.get("tags_any")
+                    or _as_flag(a.get("exclude_doc", False))
+                    or a.get("context") or a.get("condition_space")
+                    or a.get("session") or a.get("view")
+                    or a.get("start_time") is not None or a.get("end_time") is not None
+                    or _as_flag(a.get("strict_conditions", False))
+                    or ("bm25" in a and _as_flag(a.get("bm25")))):
+                return None
+        from . import hottier as _ht
+        k = _int_arg(a, "k", 20)
+        if k <= 0:
+            return None
+        # 2026-11-22（#1002）：判据从「存在」改成「新鲜」。is_fresh 一直在正确返回 False，
+        # 只是没人读它——于是陈旧热层会直答「形状对、时间窗过期」的结果（比查不到更难发现）。
+        _exists, _fresh, _hot = _hot_state(cg)
+        _age = _age_of(_hot) if _exists else None
+        _rebuild = False
+        if not _exists or not _fresh:
+            try:
+                # 不存在 ⇒ 首建；陈旧 ⇒ 再建（冷却防抖，非进程终态）
+                _rebuild = bool(_ensure_hot_async(cg))
+            except Exception:
+                pass
+            if not _exists:
+                return None                # 首建：本轮回落主库（PR #983 口径不变）
+            # scope=hot 是**使用者明示「只看热层」**（UI 首屏）——那种场合 30 秒白屏比陈旧更糟，
+            # 故不拦，但必须自曝陈旧度（下面的 stale/built_age_s/hint）。
+            # 重建连续失败（≥3 次）⇒ 不再打回主库：否则热层一旦确定性失败，每次 read 都吃
+            # 24 秒主库，比「旧答案」更糟（#1002 复审 P1-1）。改为**带标注的陈旧直答**。
+            _degraded = int(_HOT_BUILD.get("fails") or 0) >= 3
+            # 2026-11-26：**正在重建时不得打回主库**。旧逻辑把「后台重建中」(非常数 36s) 也一并
+            # return None，而重建只要 30~90s、主库一次 24~36s——等待期反而更慢，且热层永远
+            # 追不上写入（每写一条 is_fresh 就翻 False）。改为：重建中 ⇒ 用陈旧热层直答（0.15s）
+            # 并按 _tail 自曝「后台重建中」；仅当重建**连续失败**（_degraded）或未启动时才回主库。
+            if (not _hot_only) and (not _degraded) and _age is not None and _age > _hot_stale_ok():
+                return None                # 陈旧超宽限：宁可慢一轮，不给过期答案
+        _stale = bool(_exists and not _fresh)
+        _degraded = bool(_stale and int(_HOT_BUILD.get("fails") or 0) >= 3)
+        import math
+        _age_s = None
+        try:
+            if _age is not None and math.isfinite(float(_age)):
+                _age_s = round(float(_age), 1)
+        except (TypeError, ValueError):
+            _age_s = None
+        _age_txt = ("%.0f 秒" % _age_s) if _age_s is not None else "未知时长"
+        # 冷却期/未启动时不能说「重建中」（复审 P3：不自夸）
+        _tail = ("，且后台重建连续失败，这是带标注的旧快照" if _degraded
+                 else ("，后台重建中" if _rebuild else "，重建待冷却或未能启动"))
+        _hint_stale = ("命中本地热层（**已陈旧 %s**%s；要最新请 hot_first=false 查主库）"
+                       % (_age_txt, _tail))
+        res = _ht.search(cg, q, k=k, hot=_hot,
+                         visible_fn=lambda nid, rec: _hot_item_allowed(cg, a, nid, rec))   # 复用已 load 的热层（省一次 ~100 ms）+ SEC-01
+        items = res.get("items") or []
+        meta = res.get("meta") or {}
+        top = max([float(i.get("hot_score") or 0) for i in items] or [0.0])
+        # scope=hot（2026-11-14，UI 明示「只看热层」）：跳过分数门槛，**宁给弱结果也不查主库**。
+        # 用于 UI 首屏：用户要的是「立刻有东西看」，弱命中比 30 秒白屏好；
+        # meta.hot_only + hint 明示范围，避免被误读为全库结果。
+        _browse = False
+        if _hot_only and not items:
+            # 首屏浏览模式：查询词在热层无命中时，**按热层优先级出一批**（自我/锚点/近期/高重要度），
+            # 而不是让 UI 白屏 30 秒。meta.mode=browse 明示这不是检索命中。
+            # SEC-01：浏览模式同样必须逐条过 _hot_item_allowed（可见性 + 域:私密 + 过滤）。
+            try:
+                _h = _hot or {}
+                _nodes = [n for n in (_h.get("nodes") or {}).values()
+                          if isinstance(n, dict) and _hot_item_allowed(cg, a, n.get("id"), n)]
+                _w = {"self": 0.5, "anchor": 0.4}
+                _nodes.sort(key=lambda n: (_w.get(str(n.get("layer") or ""), 0.0)
+                                          + float(n.get("importance") or 0.0),
+                                          float(n.get("t") or 0.0)), reverse=True)
+                items = [dict(n, hot_score=0.0) for n in _nodes[:k]]
+                _browse = True
+            except Exception:
+                return None
+        if not items:
+            return None
+        # 2026-11-26：**常驻命中豁免分数门槛**。hot_score 是命中密度，单关键词查询上限只有
+        # 1.0（「人物树」实测 top=1.0），恒低于 _HOT_MIN_SCORE=2.0 ⇒ 单词查询被永久打回主库
+        # （0.10s → 13.19s，两边差 130 倍）。判据：首条命中带「常驻」标签——那是使用者裁定
+        # 「永远在热层」的核心记忆（hottier 组 3，优先级高于 self/anchor），主库不会有更好的
+        # 第一名，此时等主库只买到更慢。非常驻仍按原门槛（宁严勿错不变）。
+        _resident_hit = False
+        if not _hot_only and top < _HOT_MIN_SCORE:
+            try:
+                _rec1 = ((_hot or {}).get("nodes") or {}).get(items[0].get("id")) or {}
+                _resident_hit = "常驻" in (_rec1.get("tags") or [])
+            except Exception:
+                _resident_hit = False
+        if not _hot_only and top < _HOT_MIN_SCORE and not _resident_hit:
+            return None
+        # 2026-11-26（使用者裁定）：**自指查询不再绕过热层**——热层必须能回答「我是谁 /
+        # 我们约定过什么」，这正是人物树存在的意义。热层不做关系排序（保持原命中序），
+        # 但人物树的枝索引/主干（tags 含「人物树」）按 importance 补位到最前：
+        # 它们是树的入口，本来就不该靠词法运气撞进来。
+        _pin_n = 0
+        if any(w in (q or "") for w in ("我", "我们", "自己", "约定", "相识", "相爱", "身份", "来历")):
+            try:
+                # 入口优先于分数：枝索引（类别目录）永远第一，主干（关系×自我）第二，
+                # 其余按 importance——否则一个 0.92 的普通节点会挤掉「目录」自己。
+                def _prio(n):
+                    _tg = n.get("tags") or []
+                    if "枝索引" in _tg:
+                        return 0
+                    if "关系" in _tg and "自我" in _tg:
+                        return 1
+                    return 2
+                _tree = [n for n in ((_hot or {}).get("nodes") or {}).values()
+                         if isinstance(n, dict) and "人物树" in (n.get("tags") or [])
+                         and _hot_item_allowed(cg, a, n.get("id"), n)]
+                _tree.sort(key=lambda n: (_prio(n),
+                                          -float(n.get("importance") or 0.0),
+                                          -float(n.get("t") or 0.0)))
+                if _tree:
+                    _pin_s = max(float(top), _HOT_MIN_SCORE)
+                    # 只补**入口两位**（枝索引 + 主干）：补多了会把真正的内容挤到后面，
+                    # 问「我们的亲密约定」时该先看到约定本身，而不是四层目录。
+                    _pin = [dict(n, hot_score=_pin_s) for n in _tree[:2]]
+                    _pin_ids = {n.get("id") for n in _pin}
+                    items = _pin + [i for i in items if i.get("id") not in _pin_ids]
+                    _pin_n = len(_pin)
+            except Exception:
+                _pin_n = 0
+        return {"ok": True, "query": q, "k": k, "count": len(items),
+                "items": [{"id": i.get("id"), "layer": i.get("layer"),
+                            "preview": i.get("preview"), "score": i.get("hot_score"),
+                            "source": "hot"} for i in items],
+                "source": "hot",
+                "meta": {"hot_only": _hot_only, "mode": ("browse" if _browse else "match"),
+                         "hot_first": {"used": True, "hits": len(items), "top": top,
+                                       "pinned": _pin_n,
+                                       "candidates": meta.get("candidates"),
+                                       "built_at": meta.get("built_at"),
+                                       # #1002：陈旧度必须外露——使用者要能看出「这份热层多老」
+                                       "stale": _stale,
+                                       # None 而非 inf：json.dumps 会写出裸 token Infinity，
+                                       # 那不是合法 JSON，JS 侧 JSON.parse 直接抛错（复审 P0-1）
+                                       "built_age_s": (_age_s if _age_s is not None else None),
+                                       "stale_reason": ("rebuild_failed" if _degraded
+                                                        else ("stale_window" if _stale else None)),
+                                       # 宽限值外露：调用方可自己算「这次陈旧算不算越界」
+                                       "grace_s": _hot_stale_ok()}},
+                "hint": (_hint_stale if _stale else
+                         "命中本地热层（自我/近期/高重要度）；更久远的记忆请 hot_first=false 查主库")}
+    except Exception:
+        return None   # 热层任何异常都回落主库，不影响读路径
+
+# 生效条件：MDCG_SUSTAIN 为 "0"/"false" 时直接返回 None（尊重显式关闭）；否则取 name=MDCG_SUSTAIN_NAME
+# 或 "md_cg"，若该 (root,name) 已有循环则复用，没有则 ensure_loop 起一个；任何异常一律吞掉（自查不得影响工具调用）。
+def _ensure_sustain_quiet(cg):
+    """常驻循环自查（2026-11-18）：任何一次工具调用都顺手确认它在跑。
+
+    背景：启动期 `_start_sustain` 实测有时不生效——重启后心跳照写（另一进程的戳），
+    但本进程 `loop.running=false`，于是心跳第七档（主动队列）永远不跑。
+    修法：在 `_cg_dispatch` 入口幂等 ensure_loop。**不走 op=sustain 的权限面**——
+    它是内生动作，不是外部指令；令牌被收窄也不影响它。
+    """
+    try:
+        if os.environ.get("MDCG_SUSTAIN", "1") in ("0", "false", "False"):
+            return None
+        from . import sustain
+        name = os.environ.get("MDCG_SUSTAIN_NAME") or "md_cg"
+        lp = sustain.get_loop(cg, name)
+        if lp is None:
+            lp = sustain.ensure_loop(cg, name=name)
+        # ensure_loop 只建对象**不启动**（启动在 _start_sustain 里的 lp.start()）——
+        # 少了这一步就是「有循环对象但 running=False」，实测过。
+        lp.start()
+        return lp
+    except Exception:
+        return None
+
 def _cg_dispatch(cg, a):
     # issue #722（Q1=A）：**工具面 read/route 缺省放宽**——在派发入口补默认，
     # 而不是在每个调用点编造参数：读面「不编造默认」约束的是**参数推导/回显**，
@@ -2550,6 +3243,11 @@ def _cg_dispatch(cg, a):
     op = (a.get("op") or "read").strip().lower()
     if op == "help":
         return _help_call(cg, a)
+    # 常驻循环自查（2026-11-18）：启动期 `_start_sustain` 有时起不来
+    # （实测：重启后心跳 ok 但 loop.running=false ⇒ 主动队列永不运行）。
+    # 这里在**任何一次工具调用**上顺手 ensure_loop（幂等，按键复用）；
+    # 不走 op=sustain 的权限面——它是内生动作，不是外部指令。
+    _ensure_sustain_quiet(cg)
     _p = getattr(cg, "principal", None)
     if _p is not None and hasattr(_p, "require_op"):
         # P3 写口（state_event）映射到既有 "write" op 词——不给令牌 face 引入新
@@ -2559,7 +3257,71 @@ def _cg_dispatch(cg, a):
         #   state_event（写账本）→ "write"；state_view（只读回放+租约）→ "read"。
         # 用显式别名表而不是嵌套三元：check_op_table_parity 按本表对账（见 _REQUIRE_ALIAS）。
         _p.require_op(_REQUIRE_ALIAS.get(op, op))
+    if op == "profiles":
+        # issue #1005（2026-11-25）：**重建资料卡的显式入口**。此前 `profiles.build`
+        # 只有内部与测试在调，没有任何工具面入口——改完抽取规则后使用者无法让
+        # 存量卡跟上，只能找开发者跑脚本。dry_run 缺省 True（预览放行不落盘）。
+        from . import profiles as _prof
+        return _prof.build(cg, dry_run=bool(a.get("dry_run", True)),
+                           limit=(a.get("limit") or None))
     if op == "write":
+        # issue #980 问题 4（2026-11-17）：content_kind 缺省时**补 text**，
+        # 否则闸门按「未知内容类型 ''」判 BLINDSPOT——报错不说人话、模型要试三次。
+        # 补默认只影响「没声明」的情形；显式声明非法值仍按原样拒（不猜）。
+        _a_kind = a if isinstance(a, dict) else None
+        # 只对**新写**补默认类型；覆写既有节点时应继承其原类型（否则会把
+        # 「正文真变了的覆写」判成普通文本写入，绕过出单——实测 G6-7 因此变绿为红）。
+        if (_a_kind is not None and not _a_kind.get("content_kind")
+                and not _a_kind.get("node_id")):
+            _a_kind["content_kind"] = "text"
+            _a_kind["_content_kind_defaulted"] = True
+        # issue #980 问题 1（2026-11-17 使用者裁定）：**未声明层 ⇒ 默认写情景层**。
+        # 知识层是「可复用结论」，需经分层复核闸（writegate：知识=1 档需反思单元）；
+        # 默认落到 knowledge 等于让随手一写就进最高复用面——外部模型自写 0.9 正是这么发生的。
+        # 只对**新写**（无 node_id）默认落情景层；改写既有节点时保持其原层——
+        # 覆盖语义要继承，不能因为没声明就把知识层节点改落到情景层（实测会让
+        # test_issue297 / test_issue733 的「覆盖继承」断言失效）。
+        if (_a_kind is not None and not _a_kind.get("layer")
+                and not _a_kind.get("node_id")):
+            _a_kind["layer"] = "contextual"
+            _a_kind["_layer_defaulted"] = True
+        # issue #980 问题 1（2026-11-17 使用者裁定）：用途 / 身份 真正进写流程。
+
+        # 此前「用途:」标签只从**会话身份五元组**派生——身份不登记（或形态不对）就一个都没有，
+
+        # 于是「用途」在设计上存在、在实际记忆里缺席。现改为：显式 purpose 优先，其次按
+
+        # content_kind 派生默认用途；身份取 MDCG_HARNESS/MDCG_UNIT；已有同前缀标签则不动。
+
+        if _a_kind is not None:
+
+            _tags = list(_a_kind.get("tags") or [])
+
+            _purpose = str(_a_kind.get("purpose") or "").strip()
+
+            if not _purpose:
+
+                _purpose = {"work_done": "做记录", "work_wip": "做推进", "code": "做实现",
+
+                            "image_desc": "做设计", "permission": "做治理"}.get(
+
+                                str(_a_kind.get("content_kind") or "text"), "做记录")
+
+            if not any(str(t).startswith("用途:") for t in _tags):
+
+                _tags.append("用途:" + _purpose)
+
+            _u = str(os.environ.get("MDCG_UNIT") or "").strip()
+
+            _h = str(os.environ.get("MDCG_HARNESS") or "").strip()
+
+            _idv = "/".join([x for x in (_h, _u) if x])
+
+            if _idv and not any(str(t).startswith("身份:") for t in _tags):
+
+                _tags.append("身份:" + _idv)
+
+            _a_kind["tags"] = _tags
         # issue #320：op 名合规（write）不等于**参数**合规——验证态是裁决面，
         # 按参数再要一次 verify op。单点放在分派层，不下沉到库层：库层不认识角色
         # 白名单，且写面另有「入队→accept」通道（accept 的裁决权在 admin 手上）。
@@ -2739,6 +3501,11 @@ def _cg_dispatch(cg, a):
             _bucket_auto = _bki.maybe_auto_rebuild(cg)
         except Exception:            # noqa: BLE001 —— 自动重建失败不影响 info
             _bucket_auto = {"rebuilt": False, "reason": "error"}
+        try:
+            from . import bucketindex as _bki_meta
+            _bucket_stats = _bki_meta.last_stats(cg)
+        except Exception:            # noqa: BLE001 —— 诊断面不拖崩
+            _bucket_stats = {}
         from . import audit
         from . import nodefile
         from . import theory as _th
@@ -2775,6 +3542,8 @@ def _cg_dispatch(cg, a):
              # issue #812：口径写明——它是**内存索引条目数**，不是「磁盘上活节点数」
              "node_count_scope": "memory_index",
             "bucket_auto": _bucket_auto,
+            # 分桶副键计数（goal-caf158e5）：读既有元数据文件，零重算；缺失为 {}
+            "bucket_stats": _bucket_stats,
              # issue #812：落盘索引的 mtime（零成本）。若它晚于本进程启动，说明索引被外部改过。
              "index_mtime": _idx_mtime,
              "audit_kinds": audit.kinds(),
@@ -2851,6 +3620,16 @@ def _cg_dispatch(cg, a):
         from . import generation as _gen
         try:
             h.update(_gen.report())
+            # issue #980 问题 2 收尾（2026-11-17）：代码代际之外，**数据面**也要能自证。
+            # stale_on_disk 只比代码；data_stale 比「有没有 .md 比 _index.json 新」。
+            from . import freshness as _fr
+            _ds = _fr.data_stamp(getattr(cg, "root", "") or "")
+            h["data_stamp"] = {k: _ds.get(k) for k in ("files", "newest_mtime",
+                                                          "index_mtime", "elapsed_s")}
+            h["data_stale"] = bool(_ds.get("stale"))
+            if h["data_stale"]:
+                h["data_hint"] = ("有节点文件比索引新：批量判定面（stats/scrub）可能滞后；"
+                                  "单节点判定已改为读盘，不受影响。重建索引走 maintain action=reload")
         except Exception as _ge:            # noqa: BLE001
             h.update({"code_generation": None, "disk_generation": None,
                       "stale_on_disk": None, "restart_required": None,
@@ -2859,11 +3638,37 @@ def _cg_dispatch(cg, a):
 
     if op == "route":
         intent = a.get("intent") or a.get("query") or ""
+        # scope=hot（2026-11-14，UI 认知图首屏）：热层内路由，**不扫全库**。
+        # 语义：只用「自我/锚点/近期/高重要度」这批节点给出知识与建议能力，
+        # meta.scope=hot 明示范围；需要全库路由时传 scope=full 或省略。
+        if str(a.get("scope") or "").strip().lower() == "hot":
+            _hot = _try_hot_first(cg, dict(a, scope="hot", hot_first=True), intent)
+            if isinstance(_hot, dict) and _hot.get("items"):
+                knowledge, caps = [], []
+                for _it in _hot["items"]:
+                    knowledge.append({"id": _it.get("id"), "score": _it.get("score"),
+                                      "state": None, "reason": None,
+                                      "content": (_it.get("preview") or "")[:500],
+                                      "verification_basis": None})
+                    # H-4(a) 纪律：从 index 取回的 nodes 先取快照再迭代
+                    _snap = dict(cg.index["nodes"])
+                    for _n in (_snap.get(_it.get("id")) or {}).get("tags") or []:
+                        if isinstance(_n, str) and _n.startswith("cap:"):
+                            caps.append(_n[4:])
+                _m = dict(_hot.get("meta") or {})
+                _m["scope"] = "hot"
+                return {"knowledge": knowledge, "suggested_capabilities": sorted(set(caps)),
+                        "meta": _m,
+                        "note": "热层路由（自我/近期/高重要度）；全库请 scope=full"}
         res, meta = cg.search(intent, k=_int_arg(a, "k", 10),
                               context=a.get("context"), record=False,
                               view=a.get("view"),
                               **({"strict_conditions": _as_flag(a["strict_conditions"])}
                                  if "strict_conditions" in a else {}))
+        res, _rt_pd = drop_private_domain(
+            res, lambda x: _item_tags(cg, x[0]), enabled=not _as_flag(a.get("include_private")))
+        if _rt_pd and isinstance(meta, dict):
+            meta = dict(meta, private_domain_excluded=_rt_pd)
         knowledge, caps = [], []
         for n, s, q in res:
             fm = n.get("frontmatter") or {}
@@ -2881,6 +3686,47 @@ def _cg_dispatch(cg, a):
                 "note": "认知图只给知识与建议能力名，不执行；由调用方决定"}
 
     if op == "read":
+        # 理论问法**快速通道**（2026-11-17 实测）：理论域只有个位数节点，而主库全扫一次
+        # search 20–30s（k 放大后更久）。域内命中即返回，不再付全扫代价——语义也对：
+        # 问「定义」就该给定义。节点视图就地构造（不能用闭包里的 _node_view）。
+        _tq_early = any(w in (a.get("query") or "") for w in (
+            "智能系统", "元认知", "协定式", "自我赋予", "红线", "退化",
+            "五条件", "七维度", "P_trust", "信任", "情感权重"))
+        if _tq_early:
+            try:
+                _tres0, _tcnt0 = _theory_pass(cg, a.get("query") or "", k=3)  # 恒定 3 条：不再多调一次 _int_arg
+                # 阈值取 1.5：score = 3×别名重合 + 1×正文重合，
+                # 1.5 以上意味「别名强命中」；只靠正文偶然重合不得短路主路径。
+                if _tres0 and float(_tres0[0][1]) >= 1.5:
+                    _sp_on = str(os.environ.get("MDCG_SELF_PREDICT", "1")) not in ("0", "false", "")
+                    _fc0 = _self_forecast(a.get("query") or "", a) if _sp_on else None
+                    _rr0 = _self_resolve(_fc0, _tres0) if _sp_on else {"hit": None, "delta": None}
+                    return _final_out(
+                        {"meta": {"theory_route": {"domain": _tcnt0, "used": len(_tres0),
+                                     "fast_path": True},
+                                 **({"self_prediction": {"claim": _fc0["claim"],
+                                                    "confidence": _fc0["confidence"],
+                                                    "hit": _rr0["hit"],
+                                                    "delta": _rr0["delta"],
+                                                    "basis": _fc0["basis"]}}
+                                    if _sp_on else {}),
+                                 "scanned": 0, "fused": len(_tres0)},
+                         "results": [{"node": {"id": (n or {}).get("id"),
+                                               "content": (n or {}).get("content"),
+                                               "frontmatter": (n or {}).get("frontmatter") or {}},
+                                      "score": s, "state": (q2 or {}).get("state"),
+                                      "reason": (q2 or {}).get("reason")}
+                                     for n, s, q2 in _tres0]},
+                        cg, a)
+            except Exception:
+                pass
+        # 热层懒建/续建（2026-11-17 起；2026-11-22 #1002：判据从「存在」改「新鲜」，并去掉重复粘贴）
+        try:
+            _e0, _f0, _h0 = _hot_state(cg)
+            if not _e0 or not _f0:
+                _ensure_hot_async(cg)
+        except Exception:
+            pass
         # 时间算子（阶段二 4.1）：**原样透传**五个时间入参——本层不做校验也不填
         # 默认值，合法性判定单点在库层 `trust.check_time_args`（默认轴 effective
         # 亦由库层 `time_axis_of` 决定）。本层若自填默认值，两处口径就会分叉。
@@ -2987,7 +3833,7 @@ def _cg_dispatch(cg, a):
             if isinstance(_out, dict):
                 _pack2, _drop2 = drop_doc_nodes(
                     _out.get("pack") or [], lambda it: (it or {}).get("id"),
-                    a.get("exclude_doc", False))
+                    a.get("exclude_doc", False), allow=doc_allow_ids(cg))
                 if _drop2:
                     _out = dict(_out)
                     _out["pack"] = _pack2
@@ -3005,7 +3851,7 @@ def _cg_dispatch(cg, a):
             if _kwarn and isinstance(_out, dict):
                 _out = dict(_out)
                 _out["warning"] = _kwarn
-            return _out
+            return _final_out(_out, cg, a, slim=True)
         from . import refindex
         # issue #659 F26-11：过滤发生在 k 截断**之后**，当 top-k 全被 doc_ 占满时
         # 结果直接空掉（配额被吃光）。开启过滤时按 k 的若干倍超取，过滤后再截回 k。
@@ -3018,6 +3864,56 @@ def _cg_dispatch(cg, a):
         if _ctx is None and a.get("condition_space"):
             _ctx = a.get("condition_space")
             _ctx_from = "condition_space"
+        # 问题5（#929，2026-11-14）：把「按项目找 / 按用途找」直接接进检索路由。
+        # 语义：project=天元45 等价 tags_any=['项目:天元45']；purpose=做设计 等价 tags_any=['用途:做设计']。
+        # 二者可同时给（AND 语义 ⇒ 各自成一个标签，交给标签优先域按 OR 预筛后再由检索排序）。
+        # 只在显式传参时生效，绝不改缺省行为。
+        _pf_tags = []
+        for _k, _pre in (("project", "项目:"), ("purpose", "用途:")):
+            _v = a.get(_k)
+            if isinstance(_v, str) and _v.strip():
+                _pf_tags.append(_pre + _v.strip())
+        if _pf_tags and not a.get("tags_any"):
+            a = dict(a, tags_any=_pf_tags)
+        # 时间意图查询**绕过热层**（2026-11-17）：热层只按「自我/近期/重要度」收节点，
+        # 不做时间排序——问「什么时候」时若先撞热层，会拿到一堆「近的」而不是「对的」。
+        # 故带时间意图时强制走主库 + 日期加权重排（见 _time_intent_boost）。
+        _temporal_q = any(w in (q or '') for w in
+                          ('什么时候', '何时', '哪年', '哪一年', '哪月', '几月', '哪天', '多久', '时间线', '日期'))
+        # 时间意图还要**超取**：日期加权发生在 top-k 之后，若主干排在 20 名外就永远进不来。
+        if _temporal_q:
+            _k_want_t = _int_arg(a, "k", 20)
+            a = dict(a, k=min(max(_k_want_t * 6, 30), 120))
+            a = dict(a, hot_first=False)
+        # 自指查询同样绕过热层：热层按「自我/近期/重要度」收，不做关系排序，
+        # 先撞热层会拿到一堆「近的」而不是「关乎我的」。
+        _theory_keys_early = ('智能系统', '元认知', '协定式', '自我赋予', '红线', '退化',
+                              '信任', '情感权重', '五条件', '七维度', 'P_trust')  # 理论查询同样绕热层
+        # 2026-11-26（使用者裁定）：自指查询**不再**强制绕过热层——人物树就在热层里
+        # （persona_branches / trunk / 六枝成员均标「人物树」+「常驻」），热层补位后
+        # 能直接回答「我是谁 / 我们约定过什么」，不必为关系排序吃 13 秒主库。
+        # 理论问法仍绕过（热层不做理论专用路加权）。
+        if any(w in (q or "") for w in _theory_keys_early):
+            a = dict(a, hot_first=False)
+        _hf = _try_hot_first(cg, a, q)
+        if _hf is not None:
+            # 2026-11-26：**热层直答必须回 read 契约（results）**。此前直接 return _hf，
+            # 而它只有 items（{id,preview,score,source}）——上层读 results 恒为空，
+            # 于是「快了但没内容」，等于换个方式失忆（实测 0.216s / ids=[]）。
+            # 热层只存 preview，正文仍回主库逐条按密级取（不绕密级，_node_view 统一形状）。
+            _hrows = []
+            for _it in (_hf.get("items") or []):
+                _n = cg.get(_it.get("id")) or {}
+                if not _n:
+                    continue
+                _hrows.append({"node": _node_view(_n),
+                               "score": _it.get("score"),
+                               "state": None, "reason": None,
+                               "source": "hot"})
+            if not _hrows:
+                return None
+            return _final_out(dict(_hf, results=_hrows), cg, a, slim=True)
+
         search_args = dict(layer=a.get("layer"), k=_int_arg(a, "k", 20),
                            context=_ctx, session=a.get("session"),
                            validity=a.get("validity"),
@@ -3032,18 +3928,25 @@ def _cg_dispatch(cg, a):
             # 结果会假性空掉，故两者共用同一条超取规则。
             search_args["k"] = min(max(_k_want * 4, _k_want + 32), 400)
         if a.get("bm25", True) and hasattr(cg, "search_rrf"):
-            # 【issue #811】read 面早先**忽略 `semantic`**（该参数只在 mdcg_search 生效）⇒ 传了等于没传。
-            # 现显式并入第 6 路（向量/语义仅在库里有向量时才产候选，没有则自然为空，不造假）。
             _paths = ("bm25", "semantic") if a.get("semantic") else ("bm25",)
-            ranked, meta = cg.search_rrf(q, paths=_paths, **search_args)
-            res = [(n, s, qual) for n, s, qual, _provenance in ranked]
+            # 标签限定检索走单路优先域（目标②）：融合六路未接预筛；单路实测 0.31s（全库 24-38s）。
+            if a.get("tags_any"):
+                _sa = dict(search_args)
+                _sa["tags_any"] = a.get("tags_any")
+                ranked, meta = cg.search(q, **_sa)
+                if isinstance(meta, dict):
+                    meta["search_path"] = "single_preferred"
+                res = [(x[0], x[1], x[2]) for x in (ranked or [])]
+            else:
+                ranked, meta = cg.search_rrf(q, paths=_paths, **search_args)
+                res = [(n, s, qual) for n, s, qual, _provenance in ranked]
         else:
             res, meta = cg.search(q, **search_args)
         # read 面过滤 doc_ 索引节点（2026-10-23 使用者批准）：doc_ 为会话日志切片，
         # 与真记忆卡同分（0.016）且占 top5 的 60–80%，稀释可达性。默认 true，可显式关。
         # issue #653：判据收敛到 drop_doc_nodes（单一真源），不再就地手写第二条。
         res, _excluded_doc = drop_doc_nodes(
-            res, lambda x: (x[0] or {}).get("id"), _doc_filter_on)
+            res, lambda x: (x[0] or {}).get("id"), _doc_filter_on, allow=doc_allow_ids(cg))
         # issue #721：标签过滤（search 路径）。与 recall 路径同一判据函数 filter_by_tags，
         # 语义见其 docstring：多标签 OR / 全等 / 无匹配返回空集 / exclude 优先于 include。
         _tag_dropped = 0
@@ -3054,9 +3957,80 @@ def _cg_dispatch(cg, a):
         # 截回调用方要的 k（超取只为让被过滤项不占配额，不改变对外语义）
         if (_doc_filter_on or _tag_on) and len(res) > _k_want:
             res = res[:_k_want]
+        # 理论问法专用路（2026-11-17）：什么叫/是什么意思/怎么产生/差在哪/条件是什么/怎么算
+        # 理论名词本身即触发器（不只是疑问词）——否则「最小智能系统的条件」这类问法进不来。
+        _theory_keys = ("智能系统", "元认知", "协定式", "自我赋予", "红线", "退化",
+                        "信任", "情感权重", "五条件", "七维度", "P_trust")
+        _theory_q = any(w in (q or "") for w in _theory_keys) or any(w in (q or "") for w in (
+            "什么叫", "是什么意思", "怎么产生", "怎么来的", "差在哪", "区别是什么",
+            "条件是什么", "怎么算"))
+        if _theory_q:
+            try:
+                _tres, _tcount = _theory_pass(cg, q, k=_k_want)
+                if _tres:
+                    _have = {(x[0] or {}).get("id") for x in res}
+                    # 理论结果**置顶**（不是只补缺）：同一节点若已在主结果里也要提前。
+                    _extra = list(_tres)
+                    if _extra:
+                        _ids = {(y[0] or {}).get("id") for y in _extra}
+                        res = list(_extra) + [x for x in res if (x[0] or {}).get("id") not in _ids]
+                    if isinstance(meta, dict):
+                        meta["theory_route"] = {"domain": _tcount, "used": len(_tres)}
+            except Exception:
+                pass
+        # 时间意图重排（2026-11-17）：问「何时」时按日期存在性加权；未受益不写 meta。
+        # 自指查询要看自我层（2026-11-17）：库层默认检索**不含 layer=self**（安全默认），
+        # 导致「我们怎么走到今天 / 什么时候立的约定」摸不到人物树主干。
+        # 判据：查询含人称/关系词时，补一路 layer=self 并按分数并入（去重，不覆盖原序）。
+        _self_q = any(w in (q or "") for w in ("我", "我们", "自己", "约定", "相识", "相爱", "身份", "来历"))
+        if _self_q and not a.get("layer"):
+            try:
+                _sres, _ = cg.search(q, k=6, layer="self", record=False)
+                if _sres:
+                    # 2026-11-26：去重不得吃掉提分。旧逻辑把「已在主结果里」的节点整条排除出
+                    # _extra，而这些节点恰是目标本身的弱匹配（0.015 混进主结果），自我层
+                    # 0.72 的高分因此白算——实测「我们的约定」主干 persona_trunk_* 落到第 9、
+                    # 「人物树」同理。改为：已有节点取 max(原分, 自我层分+加权)，新节点追加。
+                    _idx = {}
+                    for _i, _x in enumerate(res):
+                        _idx.setdefault((_x[0] or {}).get("id"), _i)
+                    _merged = 0
+                    _promoted = 0
+                    for _x in _sres:
+                        _nid = (_x[0] or {}).get("id")
+                        _b = float(_x[1]) + 0.5
+                        if _nid in _idx:
+                            _i = _idx[_nid]
+                            if float(res[_i][1]) < _b:
+                                res[_i] = (res[_i][0], _b, res[_i][2])
+                                _promoted += 1
+                        else:
+                            res.append((_x[0], _b, _x[2]))
+                            _merged += 1
+                    if _merged or _promoted:
+                        res.sort(key=lambda x: -float(x[1]))
+                    if isinstance(meta, dict):
+                        # 合并数**恒写**（含 0）：0 也要可审计
+                        meta["self_route"] = {"merged": _merged, "promoted": _promoted}
+            except Exception:
+                pass
+        res, _boosted = _time_intent_boost(res, q)
+        if _boosted and isinstance(meta, dict):
+            meta["time_route"] = {"by": "date_presence", "boosted": _boosted}
         meta = _note_doc_filter(meta, _excluded_doc, _doc_filter_on)
         if _tag_on:
             meta = _note_tag_filter(meta, _tag_dropped, _inc_tags, _exc_tags)
+        # 自我预测闭环（2026-11-17）：预测在同轮内被实际结果检验，不跨轮等外部反馈。
+        if str(os.environ.get("MDCG_SELF_PREDICT", "1")) not in ("0", "false", ""):
+            try:
+                _fc = _self_forecast(q, a)
+                _rr = _self_resolve(_fc, res)
+                if isinstance(meta, dict):
+                    meta["self_prediction"] = {"claim": _fc["claim"], "confidence": _fc["confidence"],
+                                                "hit": _rr["hit"], "delta": _rr["delta"],
+                                                "basis": _fc["basis"]}
+            except Exception:
+                pass
         _out = {"meta": meta, "results": [
             {"node": _node_view(n), "score": s, "state": q2.get("state"),
              "reason": q2.get("reason"),
@@ -3068,7 +4042,7 @@ def _cg_dispatch(cg, a):
             for n, s, q2 in res]}
         if _kwarn:
             _out["warning"] = _kwarn
-        return _out
+        return _final_out(_out, cg, a)
 
     if op == "audit":
         # 路线 C（2026-10-05，多主体世界模型对齐 v0.1 §4）：证据审计面——
@@ -3108,6 +4082,18 @@ def _cg_dispatch(cg, a):
         # 形态注册于 writepipe.default_pipeline()，次序/启停不再硬编码于
         # 本文件；新增闸门 = register_before 一行，即插即拔。
         # 角色/层权限校验在 MdCGSecure.add 库层，结构上不可被拦截器绕过。
+        # 用途标签（goal-caf158e5）：与 mdcg_remember 同一判据同一形态——按会话身份派生，
+        # 不靠内容关键词；无身份不出标签。**只加标签**，不改层、不改落点、不改闸顺序。
+        try:
+            from . import identity_names as _idn
+            _pt = _idn.purpose_tag(a.get("session"))
+            if _pt:
+                _tg = list(a.get("tags") or [])
+                if _pt not in _tg:
+                    _tg.append(_pt)
+                a = dict(a, tags=_tg)
+        except Exception:            # noqa: BLE001 —— 打标失败不得影响写入
+            pass
         from .writepipe import default_pipeline
         # **元数据补丁**（issue #732 的实用形态）：只给 node_id + tags /
         # condition_space / depends_on 而不给 content ⇒ 视为「改元数据、不动
@@ -3302,7 +4288,7 @@ def _cg_dispatch(cg, a):
                                 redteam=a.get("redteam"), issues=a.get("issues"),
                                 override=bool(a.get("override")),
                                 reviewed_by=a.get("reviewed_by"),
-                                decided_by=a.get("decided_by"))
+                                decided_by=a.get("decided_by"), _untrusted_review=True)
 
     if op == "forget":
         if (a.get("action") or "forget").strip().lower() == "restore":
@@ -3716,6 +4702,19 @@ def _session_call(cg, a):
             importance=float(0.6 if imp is None else imp),
             sensitivity=a.get("sensitivity"), conditions=a.get("conditions"),
             basis=a.get("basis") or "data")
+    # issue #694（使用者裁定）：默认公开，**逐会话自选私有**。
+    # 只切「后续写入的默认密级」——不动已写节点（改历史是危险动作，另给迁移 op 的位置）。
+    if act in ("private", "public", "visibility"):
+        from .sustain import SessionLedger as _SL
+        _sess = a.get("session") or getattr(cg, "session", None)
+        _led = _SL(cg.root)
+        if act == "visibility":
+            return {"session": _sess, "private": _led.is_private(_sess),
+                    "mode": "private" if _led.is_private(_sess) else "public"}
+        if principal is not None and not getattr(principal, "can_write", False):
+            principal.require_admin("session_visibility")   # 改档属写面
+        return _led.set_private(_sess, act == "private")
+
     if act == "recall":
         return cg.session_recall(
             session=a.get("session"), limit=int(a.get("limit") or 5),
@@ -3925,6 +4924,13 @@ def _maintain_call(cg, a):
     # 保写入延迟恒定——多跳的重算成本交给巡检面）。
     #   · 预演（默认 apply=False）→ 只出可达集报表，放行写层角色先看影响面；
     #   · apply=True → 直接改写下游验证态（同步写盘）→ 管理操作。
+    # issue #980（2026-11-17）：批量写盘前先把索引修好——外部手改 .md 时索引是旧世界，
+    # 判定面读索引会得出旧结论。只在 apply（真写盘）批次做，预演不付这 1.2s。
+    if apply:
+        try:
+            a["_index_refresh"] = cg.ensure_index_fresh_for_batch(reason="maintain_" + act)
+        except Exception:
+            pass
     if act == "propagate":
         from . import trust as _trust
         if apply and principal is not None:
@@ -4112,6 +5118,16 @@ def _ref_call(cg, a):
             cg, ledger=refindex.Ledger(cg.root),
             max_nodes=int(a.get("max_nodes") or refindex.MAX_CHECK))
         res["action"] = "check"
+        # issue #770：存量嵌套根重复读数（只报告，不落删除）
+        try:
+            _np, _ns = refindex._nested_dup_scan(
+                cg, max_nodes=int(a.get("max_nodes") or refindex.MAX_CHECK))
+            res["nested_duplicate"] = {
+                "found": len(_np), "groups": _ns["groups"],
+                "truncated": _ns["truncated"], "plan": _np[:50],
+                "hint": "存量嵌套根重复（内层根与外层根索引同一物理文件）；"                        "清退走 op=ref action=prune_nested（dry_run=true 先看清单）"}
+        except Exception as _e770:
+            res["nested_duplicate"] = {"found": None, "error": str(_e770)[:160]}
         res["note"] = ("stale=源已改动（区间哈希不匹配）→ 重跑 op=index_code / "
                        "op=index_doc 重建；dangling=源已删除 → 走 op=ref action=prune "
                        "（软删，可 restore）或恢复真源后重建。巡检只读、不改源文件；"
@@ -4128,6 +5144,21 @@ def _ref_call(cg, a):
                        "importance≥0.7）会被拦下并列入 skipped_protected，"
                        "不越权强删；删除可经 op=restore 回滚。")
         return res
+    if action in ("prune_nested", "prune-nested"):
+        # issue #770：存量嵌套根重复的清退出口（dry_run 默认 True——不预演不删）
+        _dr = a.get("dry_run")
+        _dry = True if _dr is None else bool(_dr)
+        if not _dry and a.get("apply") is False:
+            _dry = True
+        out770 = refindex.prune_nested(
+            cg, dry_run=_dry,
+            max_nodes=int(a.get("max_nodes") or refindex.MAX_CHECK))
+        out770["action"] = "prune_nested"
+        out770["note"] = ("只删**内层根**那套，且外层根已有同 realpath 文件的节点（删完不丢内容）；"
+                          "删除走软删+审计，受保护节点（self/anchor、importance≥0.7）列入 "
+                          "skipped_protected 不越权；可经 op=restore 回滚。"
+                          "dry_run 默认 true：先看清单再 apply。")
+        return out770
     if action not in ("read", "get"):
         raise ValueError(f"ref 未知 action：{action}（支持 read|check|stat|prune）")
     nid = (a.get("node_id") or "").strip()
@@ -4212,6 +5243,28 @@ def _stg_call(cg, a):
     op = (a.get("op") or "").strip().lower()
     axis = a.get("time_axis") or "observed"
     if op == "relation":
+        # scope=hot（2026-11-14，UI 时空页）：两个节点都在热层时**直接比对**，不扫全库。
+        # 语义：命中则正常返回关系；任一不在热层 ⇒ 回落全库（不猜、不伪造）。
+        if str(a.get("scope") or "").strip().lower() == "hot":
+            try:
+                from . import hottier as _ht
+                _h = _ht.load(cg.root) or {}
+                _hn = _h.get("nodes") or {}
+                _ka, _kb = str(a.get("a") or ""), str(a.get("b") or "")
+                if _ka in _hn and _kb in _hn:
+                    _ra, _rb = _hn[_ka], _hn[_kb]
+                    if _hot_item_allowed(cg, a, _ka, _ra) and _hot_item_allowed(cg, a, _kb, _rb):
+                        _out = {"a": _ka, "b": _kb,
+                                "same_layer": _ra.get("layer") == _rb.get("layer"),
+                                "same_session": bool(_ra.get("session"))
+                                and _ra.get("session") == _rb.get("session"),
+                                "a_layer": _ra.get("layer"), "b_layer": _rb.get("layer"),
+                                "time_axis": axis,
+                                "previews": [_ra.get("preview"), _rb.get("preview")],
+                                "scope": "hot"}
+                        return _out
+            except Exception:
+                pass
         return stg.relation(cg, a.get("a", ""), a.get("b", ""), time_axis=axis)
     if op == "timeline":
         return stg.timeline(cg, layer=a.get("layer"),
@@ -4219,7 +5272,7 @@ def _stg_call(cg, a):
                             desc=bool(a.get("desc", True)), time_axis=axis,
                             # 会话视图：缺省读遍所有会话，"*" = 显式跨会话，
                             # 其它值 = 本会话视图（自动召回走这条防串台）
-                            session=a.get("session"))
+                            session=a.get("session"), normalize_session=_normalize_session)
     if op == "anchors":
         return stg.anchors(cg, time_window=a.get("time_window"), bbox=a.get("bbox"),
                            layer=a.get("layer"), limit=int(a.get("limit") or 50),
@@ -4276,24 +5329,48 @@ def _search_job_gc(now=None, reserve=0):
             _SEARCH_JOBS.pop(_k, None)
 
 
+# 生效条件：cg 为当前调用实例；取不到 principal 时返回全 None 指纹（比对不因此放行）。
+def _search_job_owner(cg):
+    """取当前**请求级**身份指纹（issue #1011-2）。"""
+    p = getattr(cg, "principal", None)
+    return {"token_id": getattr(p, "token_id", None),
+            "unit": getattr(p, "unit", None),
+            "actor": getattr(p, "actor", None),
+            "session": getattr(cg, "session", None)}
+
+
 def _search_job_submit(cg, args, defer_s):
     """提交异步检索：返回工单，不等待检索完成。"""
-    import random as _rnd
+    import secrets as _sec
     import threading as _th
     import time as _t
     with _SEARCH_JOBS_LOCK:
         _search_job_gc(reserve=1)      # 给自己预留一格，插入后不超过上限
-        jid = "sjob_%d_%04d" % (int(_t.time() * 1000), _rnd.randint(0, 9999))
+        # issue #1011-2：原 `sjob_<ms>_<randint(0,9999)>` 只有 1 万个取值且时间可猜，
+        # 而工单里装着检索结果（可能含高权令牌才看得到的条目）⇒ 换成 128 位随机。
+        jid = "sjob_" + _sec.token_hex(16)
         rec = {"job_id": jid, "status": "pending", "created": _t.time(),
                "query": args.get("query"), "result": None, "error": None,
-               "elapsed_s": None}
+               "elapsed_s": None, "owner": _search_job_owner(cg)}
         _SEARCH_JOBS[jid] = rec
     payload = {k: v for k, v in args.items() if k not in ("defer_s", "job_id")}
 
     def _run():
         _t0 = _t.time()
         try:
-            out = call_tool(cg, "mdcg_search", payload)
+            # 后台线程没有调用方的 TLS 覆盖值 ⇒ 必须按**提交者**身份重建作用域，
+            # 否则它跑的是进程基身份（比提交者宽，等于越权）。
+            _sp = _search_job_owner(cg)
+            _scope = getattr(cg, "scoped_scope", None)
+            if callable(_scope) and _sp.get("actor") is not None:
+                from .security import Principal as _P
+                with _scope(principal=_P(actor=_sp["actor"],
+                                         unit=_sp.get("unit"),
+                                         session=_sp.get("session")),
+                            session=_sp.get("session")):
+                    out = call_tool(cg, "mdcg_search", payload)
+            else:
+                out = call_tool(cg, "mdcg_search", payload)
             with _SEARCH_JOBS_LOCK:
                 rec["status"] = "done"
                 rec["result"] = out
@@ -4311,8 +5388,12 @@ def _search_job_submit(cg, args, defer_s):
                     % (int(defer_s) if defer_s else 10)}
 
 
-def _search_job_result(jid):
-    """取异步检索结果：pending 原样回报，done 带 result，error 带 error。"""
+def _search_job_result(jid, cg=None):
+    """取异步检索结果：pending 原样回报，done 带 result，error 带 error。
+
+    issue #1011-2：工单绑定**提交者身份**（token_id/unit/actor/session）——非提交者取结果
+    一律拒绝。修前任何能报出 job_id 的调用方都能读走别人的检索结果（含高权可见条目）。
+    """
     with _SEARCH_JOBS_LOCK:
         _search_job_gc()
         rec = _SEARCH_JOBS.get(str(jid))
@@ -4320,6 +5401,10 @@ def _search_job_result(jid):
             return {"job_id": str(jid), "status": "unknown",
                     "error": "未知或已过期的 job_id（工单保留 %d 秒）" % int(_SEARCH_JOB_TTL)}
         snap = dict(rec)
+    if cg is not None and "owner" in snap:
+        if _search_job_owner(cg) != snap.get("owner"):
+            return {"job_id": str(jid), "status": "forbidden", "ok": False,
+                    "error": "job_id 不属于当前身份（工单绑定提交者 token/unit/session）"}
     out = {"job_id": snap["job_id"], "status": snap["status"],
            "elapsed_s": snap.get("elapsed_s")}
     if snap["status"] == "done":
@@ -4369,9 +5454,18 @@ def call_tool(cg, name, args):
     # 的授权；与上方「session 不参与任何 ops 裁决」的原设计意图一致）。
     if scope is p and not sess:
         return _dispatch(cg, name, a)
+    # issue #1011-2：**不得就地改写共享实例**。原注释「单线程 stdin 循环：无并发竞争」
+    # 已被 `_search_job_submit`（defer_s>0 的后台线程在同一个 cg 上再调 call_tool）
+    # 与 `_ensure_hot_async` 推翻：两线程交错时高权 scope 会被覆盖、finally 互相写脏，
+    # 表现为权限串台 / 会话泄漏。改用线程作用域：只改本线程覆盖值，退出精确还原。
+    _scoped = getattr(cg, "scoped_scope", None)
+    if callable(_scoped):
+        with _scoped(principal=scope, session=(sess or scope.session)):
+            return _dispatch(cg, name, a)
+    # 兜底（旧 cg 对象无 scoped_scope 时）：按原语义就地改写并还原。
     saved_p, saved_s = cg.principal, getattr(cg, "session", None)
     had_s = hasattr(cg, "session")
-    cg.principal = scope             # 单线程 stdin 循环：无并发竞争
+    cg.principal = scope
     if had_s:
         cg.session = sess or scope.session
     try:
@@ -4487,6 +5581,45 @@ def recall_fusion_default(use_fuzzy, use_semantic, use_goal, use_causal,
             else None)
 
 
+#: CJK 判据（查询里出现任一汉字即视为中文查询）。
+_CJK_RE = None
+
+
+def _has_cjk(text):
+    """查询是否含汉字（bm25 的 CJK 分词是「连续汉字 = 一个 token」，见 md_cg/bm25.py）。"""
+    global _CJK_RE
+    if _CJK_RE is None:
+        import re
+        _CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+    return bool(_CJK_RE.search(text or ""))
+
+
+# 生效条件：query 可为任意字符串（None/空串按「无汉字」处理）、flag ∈ {None, True, False}、has_rrf 为布尔；返回是否使用 bm25 路；不做 IO、不看环境变量。
+def recall_use_bm25(query, flag=None, has_rrf=True):
+    """`mdcg_recall` 的 bm25 路取用判据（唯一单点，供守卫断言，issue #999）。
+
+    实测依据（两处，方向相反，故不能全局翻开关）：
+      * **英文**：LongMemEval-S 419 题（只索引 user turn）缺省六路 R@5 0.4916，
+        把 lexical 换成 bm25 后 0.8234（+33.2pp）；
+      * **中文**：CJK 探针（memory-bench-1000）lexical prefix 100% / mid 99.2%，
+        同口径 bm25 只有 89.2% / 92.5% —— 因为 `md_cg/bm25.py` 的 _WORDS 把
+        「一段连续汉字」当**一个 token**（不做中文分词），查询的汉字段必须与
+        正文某段逐字相同才命中；lexical 路子串匹配，天然适配中文。
+
+    判据：缺省按**查询脚本**自适应（各走各的最优路），显式传参可强制覆盖：
+      flag=None → 纯拉丁查询用 bm25，含汉字的用 lexical；
+      flag=True → 强制 bm25；flag=False → 强制 lexical。
+    has_rrf=False（cg 无 search_rrf）时恒 False——回退路径必须仍能召回。
+    """
+    if not has_rrf:
+        return False
+    if flag is not None:
+        return bool(flag)
+    if not (query or "").strip():
+        return False          # 空查询：没有词可打分，别白建一次 bm25 索引
+    return not _has_cjk(query)
+
+
 # 生效条件：name 为已注册工具名之一（cg / stg / mdcg_whitebox / mdcg_service_info / mdcg_remember 等）；name 属 _MDCG_OP_REQUIRE 且 cg.principal 具 require_op 属性时先 require_op（越权抛 AccessDenied），principal 为 None 或无该方法时跳过；cg 走 _cg_call、stg 走 _stg_call、whitebox 走 _whitebox_call；未识别的 name 返回含 error 的响应字典而不抛异常，进程不因此中断；mdcg_forget 走 cg.forget_gated（同 cg(op=forget) 的档位路径）、mdcg_remember 的非 gated 直写分支在同 id 覆写时先过 cg.write_qualify 再按档位判定（三档自治批次②）；
 # issue #86（2026-10-09 DSH 端）：**令牌运行期复检**。
 # 背景：令牌只在服务启动时 verify_token 一次（_identity），之后全程用缓存的
@@ -4597,6 +5730,11 @@ def _dispatch(cg, name, args):
         # 位置也在链首（未落盘、未建边、不过闸审计）。
         # layer 缺省按本通路口径（contextual）代入——否则闸会去 knowledge 层找而永不命中。
         from .writepipe import _gate_dedupe as _dedupe677
+        _a749r, _note749r = _layer_gate_apply(dict(a, layer=a.get("layer") or "contextual"))
+        a = _a749r
+        # 劝告模式：不改写入结果，但把「看起来不像知识」的理由带回执（不静默）。
+        if _note749r:
+            _warn749 = _note749r
         _dup677 = _dedupe677({"a": {**a, "layer": a.get("layer") or "contextual"}, "cg": cg})
         if _dup677 is not None:
             return _dup677
@@ -4635,6 +5773,18 @@ def _dispatch(cg, name, args):
                     "got_type": type(a.get("role")).__name__,
                     "hint": "role 须为字符串（省略即合法）；非字符串会让节点落盘后被自家"
                             "装载器判 frontmatter 损坏而**隔离**（不进索引、get/search 读不到）。"}
+        # 用途标签（goal-caf158e5 第②步）：由**会话身份派生**，不靠内容关键词；
+        # 无身份（旧形态标识/未登记）则不出标签——不猜。只加标签，不改落层与落点。
+        try:
+            from . import identity_names as _idn
+            _pt = _idn.purpose_tag(a.get("session"))
+            if _pt:
+                _tg = list(a.get("tags") or [])
+                if _pt not in _tg:
+                    _tg.append(_pt)
+                a = dict(a, tags=_tg)
+        except Exception:            # noqa: BLE001 —— 打标失败不得影响写入
+            pass
         if a.get("gated"):
             res = cg.remember_gated(
                 nid, a.get("content", ""), layer=a.get("layer") or "contextual",
@@ -4657,8 +5807,16 @@ def _dispatch(cg, name, args):
                 consistency=bool(a.get("consistency", True)),
                 on_conflict=a.get("on_conflict") or "defer",
                 derived_from=_split_ids(a.get("derived_from")),
-                relation=a.get("relation"))
+                relation=a.get("relation"),
+                # issue #1005（2026-11-25）：**收到时刻**透传（`remember_gated(**kw)`
+                # → `add(**kw)` → fm）。这戳只用于排序与「我们何时知道的」；
+                # 「他何时说的」看原话里提到的时间（reldate 按它换算）。
+                # 不传 ⇒ 零落键，既有 fm 形态逐位不变。
+                received_at=a.get("received_at"))
             res.setdefault("ok", res.get("verdict") == "ACCEPT")
+            _w = locals().get("_warn749")
+            if _w and isinstance(res, dict):
+                res.setdefault("layer_warning", _w)
             return res
         # ⑥（P-9b）：直写**不去重**是文档化现状（writelimit.py 模块头注 :9-12：
         # 限流/同构聚合只作用 contextual 层，knowledge 等手动纪律写入不受限）
@@ -4757,6 +5915,8 @@ def _dispatch(cg, name, args):
                          override=bool(a.get("override")),
                          consistency=bool(a.get("consistency", True)),
                          on_conflict=a.get("on_conflict") or "reject",
+                         # 【情景层 v0.1】diary 声明透传：角色名/地点/事件日由调用方声明，不靠抽取。
+                         **({"diary": a["diary"]} if isinstance(a.get("diary"), dict) else {}),
                          derived_from=_split_ids(a.get("derived_from")),
                          relation=a.get("relation"))
         if written is None:
@@ -4780,6 +5940,10 @@ def _dispatch(cg, name, args):
         # 三键铁律（protocol.WRITE_TRIO / 协议文档 :28「任一形态必含 ok/id/committed」）
         # 在此补齐：不改写入语义，只补判据键。
         out = {"ok": True, "id": nid, "committed": True}
+        _w = locals().get("_warn749")
+        if _w:
+            out["layer_warning"] = _w   # issue #749：劝告模式不改写入，只把理由带回执
+
         if _prior is not None:
             out["overwrite_of"] = _prior
             out["overwrite_ratio"] = _prior_cov
@@ -4796,10 +5960,13 @@ def _dispatch(cg, name, args):
         return out
 
     if name == "mdcg_recall":
-        # recall 面保持词法默认：其「缺省六路」与 sum/max 融合口径都是**已登记契约**
-        # （test_time_core_lint G8b/G8c、test_p3 A2）。BM25 默认开只落在检索面
-        # （mdcg_search / cg(op=read) 回退），recall 仍 opt-in。
-        use_bm25 = bool(a.get("bm25")) and hasattr(cg, "search_rrf")
+        # issue #999（2026-11）：bm25 不再一刀切 opt-in，而是**按查询脚本自适应**——
+        # 判据单点在 recall_use_bm25()，那里写着两处实测（英文 +33.2pp、中文 -7~11pp）
+        # 与「为什么不能全局翻开关」。中文查询仍落到缺省六路（paths=None），
+        # 故「缺省六路」与 sum/max 融合口径这两条已登记契约
+        # （test_time_core_lint G8b/G8c、test_p3 A2）对中文调用逐字不变。
+        use_bm25 = recall_use_bm25(a.get("query"), a.get("bm25"),
+                                   hasattr(cg, "search_rrf"))
         use_fuzzy = bool(a.get("fuzzy"))
         use_semantic = bool(a.get("semantic"))
         use_goal = bool(a.get("goal_path") or a.get("goal"))
@@ -4842,23 +6009,40 @@ def _dispatch(cg, name, args):
         # 注入面强制闸（使用者裁定 2026-10-21「未验证、未信任的信息本来就不应该执行」）：
         # recall 是**进上下文**的通路，故此处把带 untrusted 标记的条目剔出 pack，
         # 并在 meta 记数。检索面（mdcg_search）仍可查见它们——查得到但不进提示词。
-        _pack = cg.recall(a.get("query", ""),
-                         # `is not None`：显式 0 不再被吞成默认 1200（2026-09-24 修复）
-                         budget_tokens=int(a["budget_tokens"])
-                         if a.get("budget_tokens") is not None else 1200,
-                         max_item_tokens=int(a["max_item_tokens"])
-                         if a.get("max_item_tokens") is not None
-                         else _DEFAULT_MAX_ITEM,
-                         excerpt_strategy=a.get("excerpt_strategy") or "prefix",
-                         k=_int_arg(a, "k", 20), context=a.get("context"),
-                         include_work=bool(a.get("include_work")),
-                         paths=paths, fusion=fusion,
-                         goal_text=a.get("goal"),
-                         include_recent=bool(a.get("include_recent")),
-                         recent_limit=int(a.get("recent_limit") or 10),
-                         query_expand=_make_query_expand(a.get("expand")),
-                         session=a.get("session"),
-                         validity=a.get("validity"))
+        def _run_recall(_paths):
+            # 生效条件：_paths 为路名元组或 None（None=mdcos 缺省六路）；返回 cg.recall 的召回包。
+            return cg.recall(a.get("query", ""),
+                             # `is not None`：显式 0 不再被吞成默认 1200（2026-09-24 修复）
+                             budget_tokens=int(a["budget_tokens"])
+                             if a.get("budget_tokens") is not None else 1200,
+                             max_item_tokens=int(a["max_item_tokens"])
+                             if a.get("max_item_tokens") is not None
+                             else _DEFAULT_MAX_ITEM,
+                             excerpt_strategy=a.get("excerpt_strategy") or "prefix",
+                             k=_int_arg(a, "k", 20), context=a.get("context"),
+                             include_work=bool(a.get("include_work")),
+                             paths=_paths, fusion=fusion,
+                             goal_text=a.get("goal"),
+                             include_recent=bool(a.get("include_recent")),
+                             recent_limit=int(a.get("recent_limit") or 10),
+                             query_expand=_make_query_expand(a.get("expand")),
+                             session=a.get("session"),
+                             # issue #1005 补充①：标题卡（缺省关，行为逐位不变）
+                             card_mode=bool(a.get("card_mode")),
+                             validity=a.get("validity"))
+
+        _pack = _run_recall(paths)
+        # issue #999 兜底：脚本自适应把 bm25 选上时（bm25 缺省=按脚本判），若该路在
+        # 本库上一条都召不回（索引未建/词表不含该语言/索引损坏），退回 lexical 再跑
+        # 一次——宁可慢一倍，也不要「换了个更强的路结果召回归零」。显式 bm25=true/false
+        # 不走兜底：那是使用者明确要求的口径，静默改道等于骗人。
+        if (use_bm25 and a.get("bm25") is None
+                and isinstance(_pack, dict) and not (_pack.get("pack") or [])):
+            _lex = tuple("lexical" if _p == "bm25" else _p for _p in (paths or ()))
+            _pack2 = _run_recall(_lex)
+            if isinstance(_pack2, dict) and (_pack2.get("pack") or []):
+                _pack = _pack2
+                _pack.setdefault("meta", {})["bm25_fallback"] = "lexical"
         # 注入面强制闸（使用者裁定 2026-10-21「未验证、未信任的信息本来就不应该执行」）：
         # recall 是进上下文的通路，故把带 untrusted 标记的条目剔出 pack 并记数；
         # 检索面（mdcg_search）仍可查见——查得到，但不进提示词。
@@ -4878,19 +6062,32 @@ def _dispatch(cg, name, args):
                 if _drop:
                     _pack["pack"] = _kept
                     _pack.setdefault("meta", {})["untrusted_excluded"] = _drop
+                    # issue #1005 ②：剔除后覆盖缺口必须重算——原话轮次若正因
+                    # untrusted 被剔走，「raw_not_included」就是此刻的真话。
+                    try:
+                        from . import coverage as _cov    # noqa: PLC0415
+                        from .mdcos import RRF_K as _RRF_K    # noqa: PLC0415
+                        _g, _c = _cov.gaps(_kept, _pack.get("skipped"),
+                                           _pack.get("tokens_used"),
+                                           _pack.get("budget"),
+                                           query=a.get("query"),
+                                           baseline=1.0 / (_RRF_K + 1))
+                        _pack["coverage_gaps"], _pack["coverage_certified"] = _g, _c
+                    except Exception:            # noqa: BLE001 —— 不拖崩召回面
+                        pass
         except Exception:
             pass
         # issue #653：recall 面此前完全不读 exclude_doc（schema 挂在它身上却不生效）。
         if isinstance(_pack, dict):
             _pk, _pk_drop = drop_doc_nodes(
                 _pack.get("pack") or [], lambda it: (it or {}).get("id"),
-                a.get("exclude_doc", False))
+                a.get("exclude_doc", False), allow=doc_allow_ids(cg))
             if _pk_drop:
                 _pack = dict(_pack)
                 _pack["pack"] = _pk
                 _pack["meta"] = _note_doc_filter(_pack.get("meta"), _pk_drop,
                                                  a.get("exclude_doc", False))
-        return _pack
+        return _final_out(_pack, cg, a, slim=False)
 
     if name == "mdcg_search":
         # ---- 异步检索（2026-10-21）：把「怕超时」变成「先拿工单，过几秒来取」----
@@ -4898,7 +6095,7 @@ def _dispatch(cg, name, args):
         # 就会整单失败。异步面不改检索语义：后台线程跑的是**同一个** call_tool，
         # 只是把「等待」从客户端挪到工单上。默认关（不带 defer_s 即同步）。
         if a.get("job_id"):
-            return _search_job_result(str(a.get("job_id")))
+            return _search_job_result(str(a.get("job_id")), cg)
         try:
             _defer = float(a.get("defer_s") or 0)
         except (TypeError, ValueError):
@@ -4923,6 +6120,13 @@ def _dispatch(cg, name, args):
             try:
                 _extra = {k: v for k, v in a.items() if k not in ("query", "bm25")}
                 _extra["env_switch"] = _hc.env_switch_key()
+                # SEC-03：缓存键纳入私密域与瘦身开关（参数 + env），避免不同可见面复用同一缓存。
+                _extra["include_private"] = _as_flag(a.get("include_private"))
+                _extra["env_include_private"] = (
+                    str(os.environ.get("MDCG_INCLUDE_PRIVATE", "")).strip().lower() in ("1", "true", "on"))
+                _extra["detail"] = str(a.get("detail") or "").strip().lower()
+                _extra["env_read_slim"] = (
+                    str(os.environ.get("MDCG_READ_SLIM", "1")).strip().lower() not in ("0", "false", "off"))
                 if hasattr(cg, "_index_generation"):
                     _extra["index_gen"] = cg._index_generation()
                 # 安全自检（2026-10-21）：检索结果按 **调用者身份** 过滤
@@ -4948,8 +6152,8 @@ def _dispatch(cg, name, args):
                 if (isinstance(_tag, dict) and _tag.get("surface") == "mdcg_search"
                         and _tag.get("v") == 1 and isinstance(_rows, list) and len(_rows) == 1
                         and isinstance(_rows[0], dict)):
-                    # 深拷贝：hotcache 的 _copy_row 只浅一层，_out["results"] 列表会共享
-                    return _copy.deepcopy(_rows[0])
+                    # 深拷贝 + 出口复验（SEC-03）：缓存命中不得绕过私密域过滤或瘦身口径。
+                    return _final_out(_copy.deepcopy(_rows[0]), cg, a, slim=False)
                 _hit = None          # 形状/版本不符 ⇒ 当未命中，不猜
         res, meta = cg.search(a.get("query", ""), layer=a.get("layer"),
                               k=_int_arg(a, "k", 20), context=a.get("context"),
@@ -4960,7 +6164,7 @@ def _dispatch(cg, name, args):
                               validity=a.get("validity"))
         # issue #653：search 面此前同样不读 exclude_doc（直调库层）。
         res, _sd_drop = drop_doc_nodes(
-            res, lambda x: (x[0] or {}).get("id"), a.get("exclude_doc", False))
+            res, lambda x: (x[0] or {}).get("id"), a.get("exclude_doc", False), allow=doc_allow_ids(cg))
         meta = _note_doc_filter(meta, _sd_drop, a.get("exclude_doc", False))
         from . import conflict_surface
         _cf = conflict_surface.as_meta([n for n, _s, _q in res])
@@ -4974,16 +6178,16 @@ def _dispatch(cg, name, args):
                              "untrusted": bool((n.get("frontmatter") or {}).get("untrusted")),
                              **refindex.ref_fields(n)}
                             for n, s, q in res]}
+        _final = _final_out(_out, cg, a, slim=False)
         if _hcobj is not None and _ckw is not None:
             try:
-                # 写入时深拷贝：否则**未命中那一次**返回给调用方的对象与缓存同一份，
-                # 调用方原地改（append/改 score）就污染了缓存（蜂巢验证单元指出 _copy_row 只浅一层）。
+                # SEC-03：先过 _final_out（摘私密域/瘦身）再深拷贝入缓存，命中与未命中口径一致且不落私密条。
                 import copy as _copy2
-                _hcobj.put_query(a.get("query", ""), [_copy2.deepcopy(_out)],
+                _hcobj.put_query(a.get("query", ""), [_copy2.deepcopy(_final)],
                                  {"surface": "mdcg_search", "v": 1}, **_ckw)
             except Exception:
                 pass
-        return _out
+        return _final
 
     if name == "mdcg_get":
         _nid = a.get("node_id", "")
@@ -5058,7 +6262,7 @@ def _dispatch(cg, name, args):
                                 redteam=a.get("redteam"), issues=a.get("issues"),
                                 override=bool(a.get("override")),
                                 reviewed_by=a.get("reviewed_by"),
-                                decided_by=a.get("decided_by"))
+                                decided_by=a.get("decided_by"), _untrusted_review=True)
 
     if name == "mdcg_review_records":
         nid = a.get("node_id")
@@ -5223,73 +6427,24 @@ def _start_sustain(cg):
     return lp
 
 
+from . import session_norm as _session_norm  # noqa: E402
+
+
 # 生效条件：s=str(s or "").strip()；不以 "session-" 开头、或去前缀按 "-" 分组后长度不等于 [8,4,4,4,12]、或某组字符不都在 "0123456789abcdef" 时返回 False，三者皆过返回 True。
 def _is_dsh_session(s: str) -> bool:
-    """DSH 会话 id 形态判定：session-<8>-<4>-<4>-<4>-<12>（uuid4）。"""
-    s = str(s or "").strip()
-    if not s.startswith("session-"):
-        return False
-    groups = s[len("session-"):].split("-")
-    if [len(g) for g in groups] != [8, 4, 4, 4, 12]:
-        return False
-    return all(all(c in "0123456789abcdef" for c in g) for g in groups)
+    """DSH 会话 id 形态判定：委托 md_cg.session_norm.is_dsh_session（兼容转发）。"""
+    return _session_norm.is_dsh_session(s)
 
 
 # 生效条件：s=str(raw or "").strip()；s 为空返回 "anonymous"；非 DSH 形态返回 s；DSH 形态时以 root=os.environ.get("MDCG_DSH_SESSIONS_ROOT") or ~/.dsh/sessions 遍历条目，存在 root/<name>/s 目录则返回 s，os.listdir 抛 OSError 时返回 s，否则返回 "anonymous"。
 def _is_session5_like(s):
-    """会话身份五元组形态（s5.*）判定 —— 权威定义见 md_cg/session5.py。
-
-    设计者 2026-10-09 定稿：s5.<harness>.<unit>.<workspace>.<epoch>.<digest12>；
-    语义是会话身份由 (harness, unit, 工作区, 会话创建时间, 首条 user 消息)
-    确定性推导 —— 任何进程/端都能复算同一值，不依赖 env 传递。
-
-    为何不改主校验而走本分支：_is_dsh_session 只认 uuid4 形态，session- 前缀的
-    非 uuid4 串会被它判假进而降级 anonymous；s5.* 属「载体自定的会话名」，走
-    _normalize_session 的『非 DSH 形态原样采用』分支即可，无需改主路径。
-
-    延迟 import（且兼容包内/脚本两种加载形态），使本判定在 session5 模块缺失时
-    安全退化为「非 s5」，不影响既有会话归因。
-    """
-    try:
-        from session5 import is_session5
-    except ImportError:
-        try:
-            from md_cg.session5 import is_session5
-        except ImportError:
-            return False
-    try:
-        return bool(is_session5(s))
-    except Exception:
-        return False
+    """会话身份五元组形态（s5.*）判定：委托 md_cg.session_norm.is_session5_like（兼容转发）。"""
+    return _session_norm.is_session5_like(s)
 
 
 def _normalize_session(raw):
-    """会话 id 归一 + 轻校验（只影响归因，不影响写入）。
-
-    规则：
-      · DSH 形态且根目录下存在该会话 → 原样采用（可重算校验，防编造会话 id）；
-      · DSH 形态、根目录可读但无该会话 → "anonymous"（降级不拒绝，防特殊环境丢记忆）；
-      · 根目录不存在/不可读（未装 DSH 等）→ 原样采用（fail-soft：不因环境差异
-        丢失会话标记，此时校验降级为「仅形态判定」，是刻意的取舍）；
-      · 非 DSH 形态（载体自定的会话名）→ 原样采用；
-      · 目录根可用 MDCG_DSH_SESSIONS_ROOT 覆盖（默认 ~/.dsh/sessions）。
-    """
-    s = str(raw or "").strip()
-    if not s:
-        return "anonymous"
-    if _is_session5_like(s):          # s5 五元组形态（见 md_cg/session5.py）
-        return s
-    if not _is_dsh_session(s):
-        return s
-    root = (os.environ.get("MDCG_DSH_SESSIONS_ROOT")
-            or os.path.join(os.path.expanduser("~"), ".dsh", "sessions"))
-    try:
-        for name in os.listdir(root):
-            if os.path.isdir(os.path.join(root, name, s)):
-                return s
-    except OSError:
-        return s                      # 目录不可读：不因环境差异丢失会话标记
-    return "anonymous"
+    """会话 id 归一 + 轻校验：委托 md_cg.session_norm.normalize_session（#434 公共下沉，兼容保留）。"""
+    return _session_norm.normalize_session(raw)
 
 
 # 生效条件：raw=str(raw or "").strip()；raw 为空或恰为 "*" 时返回 None（不构成归因声明）；部署侧 MDCG_SESSION 或 DSH_SESSION_ID 去空白后非空时返回 None（环境权威，请求声明被否决）；否则返回 _normalize_session(raw)。

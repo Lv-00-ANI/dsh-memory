@@ -56,6 +56,8 @@ RULES = {
     'MDCG_HOTCACHE_MAX_NODES': {'min': 1, 'type': 'int'},
     'MDCG_HOTCACHE_MAX_QUERIES': {'min': 1, 'type': 'int'},
     'MDCG_INGEST_ROOT': {'bool_like': True, 'type': 'bool'},
+    'MDCG_INTENT_INTERVAL': {'bool_like': True, 'type': 'bool'},
+    'MDCG_INTENT_TICK': {'bool_like': True, 'type': 'bool'},
     'MDCG_LAYER_BOOST': {'type': 'str'},
     'MDCG_MCP_SURFACE': {'enum': ['kernel', 'full'], 'type': 'str'},
     'MDCG_MIN_SCORE': {'type': 'str'},
@@ -81,6 +83,7 @@ RULES = {
     'MDCG_SCOPESEL_COOC': {'type': 'str'},
     'MDCG_SCOPE_SELECT': {'type': 'str'},
     'MDCG_SCORE_MODE': {'enum': ['legacy', 'jaccard'], 'type': 'str'},
+    'MDCG_SELF_PREDICT': {'bool_like': True, 'type': 'bool'},
     'MDCG_SEMANTIC': {'bool_like': True, 'true_literals': ['1'], 'type': 'bool'},
     'MDCG_SLEEP': {'bool_like': True, 'type': 'bool'},
     'MDCG_SLEEP_GITDIR': {'type': 'str'},
@@ -104,6 +107,7 @@ RULES = {
     'MDCG_TOPIC_AGG': {'type': 'str'},
     'MDCG_TOPIC_AGG_TAGFALLBACK': {'type': 'str'},
     'MDCG_UNIFY_QUERY': {'bool_like': True, 'true_literals': ['1'], 'type': 'bool'},
+    'MDCG_VALUES_GATE': {'bool_like': True, 'type': 'bool'},
     'MDCG_WARM_SEARCH': {'type': 'str'},
     'MDCG_WRITELIMIT': {'bool_like': True, 'type': 'bool'},
     'MDCG_WRITE_ATTEMPT_LEDGER': {'bool_like': True, 'type': 'bool'},
@@ -346,6 +350,9 @@ RULES = {
     'dsh-memory-main::scripts/verify_open_encoding.py::_FLOORS': {'type': 'str'},
     'dsh-memory-main::scripts/zcode_window_hook.py::REMINDER_TMPL': {'type': 'str'},
     'dsh-memory-main::scripts/zcode_window_hook.py::WINDOW_ACK_KEY': {'type': 'str'},
+    'issue #929 问题2：big_domain 覆盖率低于此值时不收敛（跳过并标注 skipped_reason）': {'bool_like': True, 'type': 'bool'},
+    'issue #929 问题4：重复度比对自适应上限的封顶；置 240 等价旧硬截断（回退开关）': {'bool_like': True, 'type': 'bool'},
+    'issue 情绪接线：情绪/情感闭环总开关（0=关，1=落盘）。默认关，不接主链路；开启后每次观测追加 _affect.jsonl': {'bool_like': True, 'type': 'bool'},
 }
 
 

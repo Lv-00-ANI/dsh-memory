@@ -119,7 +119,50 @@ def known_nodes(cg):
 
 
 # 生效条件：cg 索引中无 node_id 条目时返回 None；有条目时先取 layer/importance（缺 importance 键回落 0.5）/protected/protection_reason/immutable/self_state/importance_source（issue50-e：缺键读 None），仅当条目缺 protected 或 immutable、或（缺 self_state 且条目 layer∈PROTECTED_LAYERS）、或（条目 layer∈PROTECTED_LAYERS 且 _GATE_UNKNOWN_KEYS 中任一键的值为 None）时再经 cg.get(node_id) 用 frontmatter 覆盖这些键（cg.get 抛异常或返回假值时保留索引值；layer 取 frontmatter.layer or 索引 layer，importance 缺键时回落索引 importance）。
-def _fm(cg, node_id):
+def _index_mtime(cg):
+    """索引文件的最后写时间（缓存到 cg 上）。用于 mtime 级新鲜度判定。"""
+    cached = getattr(cg, "_idx_mtime", None)
+    if cached is not None:
+        return cached
+    import os as _os
+    v = 0.0
+    try:
+        v = _os.path.getmtime(_os.path.join(cg.root, "_index.json"))
+    except OSError:
+        pass
+    try:
+        cg._idx_mtime = v
+    except Exception:
+        pass
+    return v
+
+def _file_newer(cg, node_id):
+    """该节点的 .md 是否比索引新（一次 stat，微秒级）。
+    索引条目里没有 mtime ⇒ 以「索引文件时间」为基线：文件更新即视为外部改过。"""
+    import os as _os
+    e = _entry(cg, node_id) or {}
+    rel = e.get("path")
+    if not rel:
+        return False
+    try:
+        return _os.path.getmtime(_os.path.join(cg.root, rel)) > _index_mtime(cg)
+    except OSError:
+        return False
+
+def _fm(cg, node_id, fresh=False):
+    """取判定所需 frontmatter。
+    fresh=True  ⇒ **强制读盘**（单节点判定）。
+    fresh=False ⇒ 读索引；但**若该文件比索引新**（外部手改），仍读盘。
+    ⇒ 「原文为真源」在判定面成立，代价是每节点一次 stat（微秒级），不是一次读盘。
+    """
+    if fresh:
+        node = cg.get(node_id)
+        if not node:
+            return None
+        fm0 = dict(node.get("frontmatter") or {})
+        fm0.setdefault("layer", node.get("layer"))
+        return fm0
+
     """取判定所需的 frontmatter 字段；索引快照门控字段**未知**时回退读文件。"""
     e = _entry(cg, node_id)
     if e is None:
@@ -134,6 +177,9 @@ def _fm(cg, node_id):
         # issue50-e：重要度来源进判定面（_node_entry/_stage 恒落该键，值可为
         # None ⇒「缺省来源」；老索引条目缺键时 .get() 同样得 None，等价缺省）。
         "importance_source": e.get("importance_source"),
+        # issue #980（2026-11-18）：确认位必须随 fm 进判据，否则按分分支
+        # 永远看不到它、带确认的 hint 也判不保护。
+        "importance_confirmed_by": e.get("importance_confirmed_by"),
     }
     # 回退读文件：索引快照缺字段时。self_state 只在受保护层（self/anchor）
     # 需要，回退代价被限制在少量节点上，不影响全量统计性能。
@@ -168,11 +214,12 @@ def _fm(cg, node_id):
             fm["layer"] = f2.get("layer") or fm["layer"]
             fm["importance"] = f2.get("importance", fm["importance"])
             fm["importance_source"] = f2.get("importance_source")
+            fm["importance_confirmed_by"] = f2.get("importance_confirmed_by")
     return fm
 
 
 # 生效条件：cg 索引无 node_id 条目（_fm 直接返回 None，不走回退读文件）时返回 (False, '')；有条目时按 layer∈PROTECTED_LAYERS 返回 (True, 层保护)；否则 protected is True 时返回 (True, protection_reason 或 '显式保护标记')；否则 importance（缺失/假值/float 转换异常一律按 0.0）≥AUTO_PROTECT_IMPORTANCE 且 importance_source 为 None（键缺省）或 'hint' 时返回 (True, 重要性保护)——issue50-e：'heuristic' 等显式非 hint 来源不得由分数触发；其余返回 (False, '')。
-def is_protected(cg, node_id):
+def is_protected(cg, node_id, fresh=False):
     """**不可遗忘**判定 → (是否受保护, 原因)。节点不存在返回 (False, "")。
 
     issue50-e（2026-10-02，使用者裁定「读面也只认显式来源」）：按分自动保护
@@ -184,14 +231,19 @@ def is_protected(cg, node_id):
     ① 键缺省（None）= 存量节点（既有 cg.add(importance=0.9) 直写、维护路径
       调分等从未有过该键）⇒ 行为一字不变——按「缺省即不认」会大规模改变
       既有保护面，禁止；
-    ② "hint" = 显式声明（写侧对 hint 过线本就打位，按分分支只是其无位形态
+    ② 【2026-11-18 按 #980 修订，覆盖原「hint 即显式声明」裁定】"hint" 只是**自评**，
+      不再自动授权保护：必须带 `importance_confirmed_by`（由设计者身份写入方落）
+      才按分保护。理由：issue #980 实测外部模型自评 importance=0.9 + 本分支 ⇒
+      自动 protected，于是「演出来的结果」被当设定锁死；原裁定假设 hint 恒来自可信
+      声明，该假设已被反例推翻。存量影响为零（真实库 hint≥0.7 仅 1 条，且带显式
+      protected 位，不走本分支）。原裁定原文保留于下一行（按分分支只是其无位形态
       的兜底，语义不变）；
     ③ "heuristic" 及其它显式来源不得由分数触发——机器推断的重要度不构成
       不可遗忘的依据。层保护（PROTECTED_LAYERS）、fm.protected 位、
       is_immutable 一律不动；MERGE 强化（forgetting.reinforce 跨 0.7 置
       protected=True）是「重复确认」的显式动作，不经本分支，不受影响。
     """
-    return is_protected_entry(_fm(cg, node_id))
+    return is_protected_entry(_fm(cg, node_id, fresh=fresh))
 
 
 # 生效条件：fm 为假值时返回 (False, "")；否则按三条真源判定——layer∈PROTECTED_LAYERS ⇒ 层保护；protected is True ⇒ 显式位；importance≥AUTO_PROTECT_IMPORTANCE 且 importance_source 为 None 或 "hint" ⇒ 按分保护；其余返回 (False, "")。
@@ -218,7 +270,13 @@ def is_protected_entry(fm):
     except Exception:
         imp = 0.0
     _src = fm.get("importance_source")
-    if imp >= AUTO_PROTECT_IMPORTANCE and (_src is None or _src == "hint"):
+    # issue #980（2026-11-18）：显式 hint 不再自动授权保护——外部模型自评
+    # importance=0.9 + 本分支 ⇒ 自动 protected，正是报告里「把演出来的结果当设定」
+    # 并锁死的机制。现要求 hint 带**独立确认**（importance_confirmed_by，由
+    # 设计者身份的写入方落）；无确认的自评只作排序分，不构成不可遗忘依据。
+    _confirmed = bool(fm.get("importance_confirmed_by"))
+    _hint_ok = (_src == "hint" and _confirmed)
+    if imp >= AUTO_PROTECT_IMPORTANCE and (_src is None or _hint_ok):
         return True, f"重要性保护：importance={imp:.2f}≥{AUTO_PROTECT_IMPORTANCE}"
     # issue50-e（2026-10-02）：按分保护**只认缺省或显式 hint 来源**——
     # 语义与边界见 docstring ①②③；_fm 恒带 importance_source 键（缺省读
@@ -227,7 +285,7 @@ def is_protected_entry(fm):
 
 
 # 生效条件：cg 索引无 node_id 条目时返回 (False, '')；有条目时若 self_state is True 一律返回 (False, '')（自我状态豁免）；否则 layer∈PROTECTED_LAYERS 返回 (True, 层保护)；否则 immutable is True 返回 (True, protection_reason 或 '显式不可覆盖标记')；其余返回 (False, '')。
-def is_immutable(cg, node_id):
+def is_immutable(cg, node_id, fresh=False):
     """**不可覆盖**判定 → (是否不可篡改, 原因)。比不可遗忘更窄，只认强信号。
 
     例外：自我状态卡（frontmatter.self_state is True）**必须可覆盖**——
@@ -235,7 +293,7 @@ def is_immutable(cg, node_id):
     但它仍然 is_protected（不可遗忘），这是「不可遗忘 ≠ 不可覆盖」的延伸。
     身份锚点不设此豁免，依旧两者皆禁。
     """
-    return is_immutable_entry(_fm(cg, node_id))
+    return is_immutable_entry(_fm(cg, node_id, fresh=fresh))
 
 
 # 生效条件：fm 为假值时返回 (False, "")；否则先判自我状态豁免（self_state is True ⇒ 返回 (False, "")），再 layer∈PROTECTED_LAYERS ⇒ (True, 层保护)，再 immutable is True ⇒ (True, protection_reason 或 '显式不可覆盖标记')，其余 (False, "")——与 is_protected_entry 对称的**条目口径**单点。
@@ -557,7 +615,8 @@ def _resolve_target(cg, node_id, layer=None, sensitivity=None):
 
 
 # 生效条件：经 _resolve_target 解析出节点真层与敏感度后，cg.principal 非 None 且具备 require_layer_write 时调 principal.require_layer_write(layer, sensitivity)（越权抛 AccessDenied），返回解析出的层；cg 无 principal（裸 MdCG）时不做任何判定。
-def require_layer(cg, node_id, layer=None, sensitivity=None, actor=None):
+def require_layer(cg, node_id, layer=None, sensitivity=None, actor=None,
+                  skip_gate=False):
     """既有节点写面的 **principal 层闸**单点（不含引擎级保护闸）。
 
     N209（2026-09-28，同族未接线的相邻写面入口）：「只有 `falsified` 一态接了
@@ -575,7 +634,7 @@ def require_layer(cg, node_id, layer=None, sensitivity=None, actor=None):
                                     sensitivity=sensitivity)
     p = getattr(cg, "principal", None)
     if p is not None and hasattr(p, "require_layer_write"):
-        p.require_layer_write(_layer, _sens)
+        p.require_layer_write(_layer, _sens, skip_gate=skip_gate)
     return _layer
 
 

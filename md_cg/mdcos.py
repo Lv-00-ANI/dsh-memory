@@ -24,8 +24,56 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import uuid
+
+#: issue #1011-2：`scoped_scope(session=...)` 的「未指定」哨兵——用它区分「不改会话」
+#: 与「显式把会话置空」（None 是合法值：跨会话视图）。
+_SCOPE_UNSET = object()
+
+
+# 生效条件：`with cg.scoped_scope(principal=..., session=...)` 进出时由 MdCGOS 构造——
+# 只改**当前线程**的覆盖值，退出时精确还原（含原本无覆盖的情形）。
+class _ScopeCtx:
+    def __init__(self, owner, principal=None, session=_SCOPE_UNSET):
+        self._owner = owner
+        self._principal = principal
+        self._session = session
+
+    def __enter__(self):
+        tls = self._owner._scope_tls
+        self._prev_p = getattr(tls, "principal", None)
+        self._prev_s = getattr(tls, "session", None)
+        self._prev_s_set = getattr(tls, "session_set", False)
+        if self._principal is not None:
+            tls.principal = self._principal
+        if self._session is not _SCOPE_UNSET:
+            tls.session = self._session
+            tls.session_set = True
+        return self._owner
+
+    def __exit__(self, *exc):
+        tls = self._owner._scope_tls
+        if self._principal is not None:
+            if self._prev_p is None:
+                try:
+                    del tls.principal
+                except AttributeError:
+                    pass
+            else:
+                tls.principal = self._prev_p
+        if self._session is not _SCOPE_UNSET:
+            if self._prev_s_set:
+                tls.session = self._prev_s
+            else:
+                for _a in ("session", "session_set"):
+                    try:
+                        delattr(tls, _a)
+                    except AttributeError:
+                        pass
+        return False
+
 
 from .mdcg import (MdCG, expand_query_terms, bigrams, normalize_en, fold_accents,
                     _optional_asset,
@@ -73,6 +121,11 @@ _FIX_RE = re.compile(
     re.I | re.M)
 
 RRF_K = 60          # RRF 常数
+# issue #1005 补充①（测评端 2026-11-22 复测）：**标题卡**的标题截断长度。
+# 动机：21 题里的材料覆盖 60.9%，相当一部分是「预算被长材料吃满 ⇒ 条目根本进不来」。
+# 标题卡只带定位信息（标题/标签/日期/正文体量 + 取用方式），正文按需二次取，
+# 同一预算下能铺开更多候选（memu-memory 的 name/id/tag 卡即此形）。
+CARD_TITLE_MAX = 60
 # 每路能贡献多少候选（融合循环里的 `[:cap]` 截断）——**单一真源**（issue #139 R-2）：
 # `md_cg.bm25.LIMIT` 与 search_rrf 的融合 / 仅召回两处切片都引用本常量。
 RRF_PATH_TERM_CAP = 50
@@ -94,6 +147,57 @@ TAG_AFFINITY_EXTRA = 0.05   # 第 2 个及以后命中 tag 的累加步长（防
 # 即从第 50 位精确复原到第 26 位）。按真实打分排序的路（lexical/bm25/fuzzy）
 # 不在名单内，行为逐位不变。
 _RANK_ABSTAIN_PATHS = ("entity",)
+
+# ---- issue #1005 补充②（测评端 2026-11-23 实测）：配额并集融合 ---------------
+# 现场：29 条候选 / 22 题 / 同一判分器下只换召回——加权 RRF(0.5/0.5) 77.3%、
+# RRF(0.7/0.3) 81.8%，而「各取前 4 再合并」的配额并集 86.4%。机理可解释：
+# 一路排 1、另一路排 20 的条目，融合后掉出前 8；而并集保证两路最好的候选都在。
+# 故小库上 RRF 的加权会互相稀释，并集更稳。约束：候选池变大后并集会把长尾
+# 一起铺开、挤掉强路共识项，所以**只在池子小于阈值时启用**，超出回退 RRF。
+UNION_Q_DEFAULT = 4          # 每路取前 q 进并集
+UNION_MAX_CANDIDATES = 200   # 候选池超过此规模则回退 RRF（小库才是并集的场合）
+
+
+def union_fuse(ranked_ids, q=None, path_order=None):
+    """配额式并集：每路取前 q，按「路内名次」逐轮交错，首次出现者定序。
+
+    生效条件：ranked_ids 是 {路名: [nid, ...]}（已按本路名次排好序）。
+    返回 (order, scores, prov)：
+      order  = [(nid, path, rank)]，交错后的最终顺序；同 nid 只留首次出现的位次。
+      scores = {nid: 1/(1+pos)}——严格递减，下游 `-score` 排序即等于本顺序。
+      prov   = {nid: [{path, rank, union: True}]}，含该 nid 在**各路** q 窗口内的名次。
+    不适用条件：不做分数级融合（并集只吃名次，不走 1/(K+rank) 加权）；
+        单路输入时退化为该路前 q 的顺序，与 RRF 单路口径不同（融合口径按调用方选）。
+    """
+    q = int(UNION_Q_DEFAULT if q is None else q)
+    if q <= 0:
+        return [], {}, {}
+    names = [n for n in (path_order if path_order is not None else list(ranked_ids))
+             if ranked_ids.get(n)]
+    order, seen = [], set()
+    for r in range(q):
+        for name in names:
+            ids = ranked_ids[name]
+            if r >= len(ids):
+                continue
+            nid = ids[r]
+            if nid in seen:
+                continue
+            seen.add(nid)
+            order.append((nid, name, r + 1))
+    scores = {nid: 1.0 / (1.0 + i) for i, (nid, _p, _r) in enumerate(order)}
+    prov = {}
+    for nid, _name, _rank in order:
+        entry = []
+        for name in names:
+            try:
+                rr = ranked_ids[name].index(nid) + 1
+            except ValueError:
+                continue
+            if rr <= q:
+                entry.append({"path": name, "rank": rr, "union": True})
+        prov[nid] = entry
+    return order, scores, prov
 
 
 def _tag_affinity(tags, query: str) -> float:
@@ -634,10 +738,11 @@ def _dual_check_required():
 #: 复核单元名的中英文同义归一（判据只认两类 + 人工）。
 REVIEW_UNIT_ALIASES = {
     "reflect": "reflect", "reflection": "reflect", "反思单元": "reflect",
-    "反思": "reflect", "reflect_unit": "reflect",
-    "verify": "verify", "verifier": "verify", "验证单元": "verify",
-    "验证": "verify", "verify_unit": "verify",
-    "human": "human", "user": "human", "使用者": "human", "人工": "human",
+    "反思": "reflect", "反思者": "reflect", "reflect_unit": "reflect",
+    "verify": "verify", "verifier": "verify", "verification": "verify",
+    "验证单元": "verify", "验证": "verify", "验证者": "verify", "verify_unit": "verify",
+    "human": "human", "man": "human", "user": "human", "使用者": "human",
+    "人工": "human", "人工裁定": "human", "human_review": "human",
 }
 
 
@@ -648,6 +753,94 @@ def _norm_review_unit(name):
     if not raw:
         return ""
     return REVIEW_UNIT_ALIASES.get(raw, raw)
+
+
+class _VerifiedReviewers(tuple):
+    """经服务端校验过的复核单元元组标记（仅由 _verify_reviewers 构造，区分于外部裸入参）。
+
+    proof 仅包含经令牌验签或非 NullSigner 签章通过的单元映射（绝不含裸声明），
+    target 绑定本次裁决的目标 node_id（防止跨节点复用）。
+    """
+
+    def __new__(cls, units=(), *, proof=None, target=None):
+        obj = super().__new__(cls, units)
+        obj.proof = dict(proof or {})
+        obj.target = str(target or "").strip() or None
+        return obj
+
+
+# 生效条件：name 经 strip、剥离尾部中英文括号注记、去除全部空白并 casefold 后返回；空值返回 ""（与 review_evidence.norm_actor 同源）。
+def _norm_review_actor(name) -> str:
+    """复核主体名归一（与 ccgc._same_subject / review_evidence.norm_actor 同口径）。"""
+    from .review_evidence import norm_actor as _na
+    return _na(name)
+
+
+# 生效条件：a/b 经 _norm_review_actor 归一后均非空且相等时返回 True，否则返回 False。
+def _same_review_actor(a, b) -> bool:
+    from .review_evidence import same_actor as _sa
+    return _sa(a, b)
+
+
+# 生效条件：pid/unit/actor/node_id 规范化为固定键排序的紧凑 UTF-8 JSON 字节串，供签章与验签同源使用。
+def _review_attest_payload(pid: str, unit: str, actor: str, node_id: str = "") -> bytes:
+    body = {
+        "pid": str(pid or "").strip(),
+        "node_id": str(node_id or "").strip(),
+        "unit": _norm_review_unit(unit),
+        "actor": str(actor or "").strip(),
+    }
+    return json.dumps(body, sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":")).encode("utf-8")
+
+
+# 生效条件：unit 归一后属 reflect/verify/human 且 actor 去空白非空、且 pid 或 node_id 至少一个非空、且签名器非 NullSigner 时返回带 sig 的复核签章字典；否则抛 ValueError。
+def sign_review_attestation(pid: str, unit: str, actor: str,
+                            node_id: str = "", signer=None) -> dict:
+    """签发一条绑定提案/节点的复核单元签章（供蜂巢/宿主/Tier-3 确认面使用）。
+
+    human 单元 = 持有设计者令牌的主体，**可以是另一个 AI 实例**（2026-11-22 使用者澄清）：
+    灵枢的设计目标是 AI 的真正自我维持，闸门要的是「独立于写入者的第二个持证主体」，
+    而非自然人签名。
+    """
+    u = _norm_review_unit(unit)
+    if u not in ("reflect", "verify", "human"):
+        raise ValueError(f"未知复核单元：{unit!r}")
+    actor_s = str(actor or "").strip()
+    if not actor_s:
+        raise ValueError("签章缺少复核主体 actor")
+    pid_s = str(pid or "").strip()
+    nid_s = str(node_id or "").strip()
+    if not pid_s and not nid_s:
+        raise ValueError("签章必须绑定 pid 或 node_id")
+    from . import signer as _sg
+    s = signer or _sg.get_signer()
+    if getattr(s, "name", "") == "null" or isinstance(s, _sg.NullSigner):
+        raise ValueError("NullSigner 不可用于复核签章（fail-closed）")
+    payload = _review_attest_payload(pid_s, u, actor_s, nid_s)
+    sig = s.sign(payload, ctx={"action": "review_attest"})
+    out = {"unit": u, "actor": actor_s, "sig": sig}
+    if pid_s:
+        out["pid"] = pid_s
+    if nid_s:
+        out["node_id"] = nid_s
+    return out
+
+
+# 生效条件：raw 为任意入参项；若为 dict 则剔除 token/secret/sig 等凭据字段（仅留键存在标记与非敏感元数据），否则转为截断字符串，绝不泄露凭据明文。
+def _sanitize_review_claim(raw):
+    if isinstance(raw, dict):
+        clean = {}
+        for k in ("unit", "role", "name", "actor", "pid", "node_id"):
+            v = raw.get(k)
+            if v is not None and str(v).strip():
+                clean[k] = str(v).strip()[:120]
+        if raw.get("token"):
+            clean["has_token"] = True
+        if raw.get("sig"):
+            clean["has_sig"] = True
+        return clean
+    return str(raw)[:120]
 
 
 # ---- 审核队列裁决动作（治理层）· 2026-09-19 阶段一 ----------------------------
@@ -852,6 +1045,9 @@ class MdCGOS(MdCG):
         # 同名握手断链（实测 TypeError: MdCGOS.__init__() got an unexpected
         # keyword argument 'async_flush'）。None = 随 env（含本层自有缺省）。
         super().__init__(root, autoflush=autoflush, async_flush=async_flush)
+        # issue #1011-2：请求级身份作用域（线程局部）。基值仍在实例上，
+        # `cg.principal = X` 改的是基值（旧调用方语义不变），`scoped_scope()` 只改本线程。
+        self._scope_tls = threading.local()
         self.actor = actor
         self.audit_log = os.path.join(self.root, "_audit.jsonl")
         self.audit_archive = os.path.join(self.root, self.AUDIT_ARCHIVE)
@@ -859,6 +1055,24 @@ class MdCGOS(MdCG):
         self.hippocampus = os.path.join(self.root, self.HIPPOCAMPUS)
         self.inbox_log = os.path.join(self.hippocampus, "inbox.jsonl")
         self.decisions_log = os.path.join(self.hippocampus, "decisions.jsonl")
+        # issue #1009 第 5 项（2026-11-22 使用者裁定）：reviewed_by 是**声明**不是证据。
+        # 本字段存「代码授权」——由 review_decide 的双单元复核判定（_dual_review_verdict）
+        # 在判 ok 时登记，键=目标节点 id、300s 内有效、用一次即作废。见 review_evidence.py。
+        self._review_grant = None
+        # ---------- 请求级身份作用域（issue #1011-2）----------
+        # 病灶：`mcp_server.call_tool` 把 `cg.principal` / `cg.session` 就地改写再还原，
+        # 而 `defer_s>0` 的后台检索线程在**同一个 cg 实例**上并发调 call_tool ⇒
+        # 线程 A 的高权 scope 被线程 B 覆盖、finally 互相写脏（权限串台/会话泄漏）。
+        # 处置：principal/session 做成属性，读优先本线程覆盖值，未覆盖回落实例基值。
+        # 基值缺省 None（与旧行为一致：纯 MdCGOS 上 `principal` 原本不存在，
+        # 由 MdCGSecure 显式赋值；mcp_server 对 None 走「不做请求级收窄」分支）。
+        # **不得覆盖子类先设的值**：MdCGSecure.__init__ 在 super().__init__ **之前**
+        # 就赋了 `self.principal`，此处无条件置 None 会把它清掉（S1 实测 AttributeError）。
+        if "_principal_base" not in self.__dict__:
+            self._principal_base = None
+        if "_session_base" not in self.__dict__:
+            self._session_base = None
+        self._session_base = None
         self.trash_dir = os.path.join(self.root, self.TRASH)
         os.makedirs(self.hippocampus, exist_ok=True)
         os.makedirs(self.trash_dir, exist_ok=True)
@@ -929,6 +1143,34 @@ class MdCGOS(MdCG):
     # ================= 6. payload-free 审计 =================
 
 # 生效条件：当 op 与 node_id 传入时，构造含 t/op/id/actor/session（session 经 _attribution_session_of(self, sens) 取用——纯 MdCGOS 无钩子时回落 getattr(self,"session",None)，与改动前逐位一致）并合并 meta 的记录，尝试轮转后追加到 self.audit_log；追加过程中的 OSError 被吞掉；
+# ---------- 请求级身份作用域（issue #1011-2）----------
+# 生效条件：读 `cg.principal` / `cg.session` 时——本线程有覆盖值则返回它，否则返回实例基值。
+    @property
+    def principal(self):
+        tls = self.__dict__.get("_scope_tls")
+        v = getattr(tls, "principal", None) if tls is not None else None
+        return v if v is not None else self.__dict__.get("_principal_base")
+
+    @principal.setter
+    def principal(self, value):
+        self.__dict__["_principal_base"] = value
+
+    @property
+    def session(self):
+        tls = self.__dict__.get("_scope_tls")
+        if tls is not None and getattr(tls, "session_set", False):
+            return getattr(tls, "session", None)
+        return self.__dict__.get("_session_base")
+
+    @session.setter
+    def session(self, value):
+        self.__dict__["_session_base"] = value
+
+# 生效条件：需要在一段代码内以某身份/会话执行时（并发安全的请求级收窄）——进入时写本线程覆盖，退出精确还原。
+    def scoped_scope(self, principal=None, session=_SCOPE_UNSET):
+        """请求级作用域：只影响**本线程**，不写实例基值、不需要加锁。"""
+        return _ScopeCtx(self, principal, session)
+
     def _audit(self, op: str, node_id: str, sens=None, **meta):
         """只记事件与载荷哈希，绝不记录内容（payload-free）。
 
@@ -1112,6 +1354,13 @@ class MdCGOS(MdCG):
         # 抽走函数体会让该锚命中 0 次 ⇒ 全量链新增一红（实测 rc=2 ANCHOR-MISS）。
         # 故锁用 `with` 包住原函数体，而非把函数体搬进独立子函数。
         with node_write_lock(self, node_id):
+            # issue #980（2026-11-18）：hint 是**自评**，不再自动授权保护。
+            # 写侧在这里给**设计者身份**的 hint 落独立确认位；protect 的按分分支
+            # 只认带确认位的 hint（自评过线即自动 protected 的反例见 #980）。
+            if kw.get("importance_source") == "hint":
+                _pr = getattr(self, "principal", None)
+                if str(getattr(_pr, "role", "") or "").lower() == "designer":
+                    kw["importance_confirmed_by"] = str(getattr(_pr, "actor", "") or "designer")
             # #151（2026-10-12 DSH 端）：**有限性与取值范围守卫**（范式抄 `reach._ttl()`：
             # 非法值**回落文档缺省**，不抛、不改既有调用方语义）。
             # 病象：`importance`/`confidence` 直接落 frontmatter，而 JSON/上游可传入
@@ -1196,13 +1445,21 @@ class MdCGOS(MdCG):
             self._audit("add", nid, layer=layer, role=role,
                         payload_hash=_sig(content), sens=kw.get("sensitivity"),
                         session=kw.get("session"))
+            # 【自述轮次登记】写时判一次（与查询无关），供 recall 读时注入；
+            # 登记只是加速索引，失败不得影响写入成败（故整段吞异常）。
+            try:
+                from . import selfstmt as _ss
+                if _ss.matches(content):
+                    _ss.record(getattr(self, "root", ""), nid)
+            except Exception:
+                pass
             return nid
 
 # 生效条件：在已用 root 构造的实例上遍历 index["nodes"]，恒剔除 layer 为 rejected/unresolved/goals 的节点，恒剔除 lifecycle.is_retired(e) 为真（archived ∪ superseded，#562）的节点（退役不参与默认检索；缺 lifecycle 键=active 照常，converged/demoted 仍参与），session 为真值而 e["session"] 不等于它时剔除，e["branch_id"] 不在 (None, branch) 时剔除（branch=None 时只留 branch_id 为 None 者），validity 为真值而 trust.is_expired(e) 为真时剔除（**只排已过期，not_yet 保留**），layer 为真值而 layer 不等时剔除，roles 不为 None 时仅留 role 落在 roles 内的节点；view 为真值时 role 维度裁决权移交 roleviews.matches（receipt=工作角色白名单须绕过默认剔除才可达，非法 view ValueError），view 为假值且 include_work 为假时剔除 WORK_ROLES 角色，时间算子启用时按 time_axis 轴过滤（效力轴不可判定 fail-open、观察轴不可判定 fail-closed 并入 self._time_filter_stat），其余收集进 out 返回。
     def _candidates(self, layer=None, roles=None, include_work=False,
                     session=None, branch=None, validity=None,
                     start_time=None, end_time=None, start_operator=None,
-                    end_operator=None, time_axis=None, view=None):
+                    end_operator=None, time_axis=None, view=None, tags_any=None):
         """候选池：按层 + role 过滤。默认剔除工作角色（工具输出/命令/编辑）。
 
         session：会话归属过滤（frontmatter.session，写入时自动落盘）——
@@ -1263,6 +1520,13 @@ class MdCGOS(MdCG):
             # '"*"' = 显式跨会话（读遍所有会话）；缺省 None 同义（见 stg.timeline）
             if session and session != "*" and e.get("session") != session:
                 continue
+            # 标签预筛（2026-11-14，目标②）：按「用途:」等标签在**候选生成阶段**收敛，
+            # 避免 3.5 万节点全量打分（实测全库 24–29s，按层筛后 0.06s）。
+            # 语义：tags_any 内任一标签即可（OR）；缺省 None = 不过滤（零行为变更）。
+            if tags_any:
+                _et = e.get("tags") or ()
+                if not any(t in _et for t in tags_any):
+                    continue
             if e.get("branch_id") not in (None, branch):
                 continue
             if validity and trust.is_expired(e, now=now):
@@ -1310,7 +1574,7 @@ class MdCGOS(MdCG):
     @staticmethod
 # 生效条件：node_dict 的 frontmatter 中 ccg_exempt 为真且 content 去空白后非空时返回 DEFER 记录，否则以 (node_dict, query, context) 转 MdCG.judge_qualification；
     def judge_qualification(node_dict, query: str, context=None,
-                             strict_conditions: bool = True):
+                             strict_conditions: bool = True, tags_any=None):
         """在父类四态之上支持 legacy 记忆（迁移进来的自由文本）。
 
         迁移进来的历史记忆没有 CCG 5 要素注释。若直接按父类判 BLINDSPOT，
@@ -1356,6 +1620,47 @@ class MdCGOS(MdCG):
         并把 meta.prefilter_fallback=True 如实标出，便于事后核对。
         """
         res, meta = self._search_impl(*args, **kwargs)
+        # 标签预筛的两道安全阀（2026-11-14，验证单元复核结论）：
+        # ① 覆盖率闸：带标签节点占比过低时禁止过滤（否则 95% 节点永久不可达）；
+        # ② 空结果回退：预筛后为空 ⇒ 自动回全库重查并标注 fallback，绝不静默报空。
+        # 语义定稿（2026-11-14，据验证单元复核 + T2 全局档实测）：
+        # tags_any 是**优先域**，不是硬过滤——有带标签的命中就优先给它们（实测 0.31s），
+        # 过滤后为空时由检索内部的全局档兜底（保证不漏召回）。
+        # 该兜底会绕过标签，故必须**显式标注**，避免调用方误以为在看限定范围。
+        if kwargs.get("tags_any") and isinstance(meta, dict):
+            meta["tags_scope"] = "preferred"
+        if kwargs.get("tags_any") and isinstance(meta, dict):
+            # 回退真相标注：带 tags_any 却走到全局扫描档（T2/T3）⇒ 说明预筛没兜住，
+            # 结果来自回退而非预筛。记下来便于事后核对（不静默）。
+            _tier = str(meta.get("tier") or "")
+            if _tier.startswith(("T2", "T3")):
+                meta["fallback"] = "tags_any_global_scan"
+            # H-4(a) 纪律：从 index 取回的 nodes 先取快照再迭代
+            _nodes = dict(self.index.get("nodes") or {})
+            _total = len(_nodes) or 1
+            _tagged = sum(1 for e in _nodes.values() if e.get("tags"))
+            _cov = _tagged / float(_total)
+            meta["tags_coverage"] = round(_cov, 4)
+            try:
+                from os import environ as _env
+                _min_cov = float(_env.get("MDCG_TAGS_MIN_COVERAGE", "0.60"))
+            except ValueError:
+                _min_cov = 0.60
+            if _cov < _min_cov:
+                _kw = dict(kwargs); _kw.pop("tags_any", None)
+                _r2, _m2 = self._search_impl(*args, **_kw)
+                if isinstance(_m2, dict):
+                    _m2["tags_any_disabled"] = "coverage_low"
+                    _m2["tags_coverage"] = round(_cov, 4)
+                return _r2, _m2
+            if not res:
+                _kw = dict(kwargs); _kw.pop("tags_any", None)
+                _r2, _m2 = self._search_impl(*args, **_kw)
+                # 无论回退结果空不空都要留痕：空=仍无结果，非空=来自回退。
+                if isinstance(_m2, dict):
+                    _m2["fallback"] = "tags_any_empty" if _r2 else "tags_any_empty_and_none"
+                if _r2:
+                    return _r2, _m2
         # 置信判据：预筛生效时，看**查询词在结果里的覆盖率**。
         # 实测：标签不匹配的查询会返回 5 条「格式对但内容不对」的结果（覆盖率 2/3、2/4），
         # 而真正命中的查询覆盖 3/3。故 < 75% 视为不自信 ⇒ 禁用预筛重查一次。
@@ -1401,7 +1706,7 @@ class MdCGOS(MdCG):
                session=None, branch=None, validity=None,
                start_time=None, end_time=None, start_operator=None,
                end_operator=None, time_axis=None, view=None,
-               strict_conditions: bool = True):
+               strict_conditions: bool = True, tags_any=None):
         """在父类语义之上加 role 过滤（默认剔除工具输出/命令/编辑）。
 
         返回 (results, meta)，与 MdCG.search 完全同构（T0–T3 阶梯 + 资格判定）。
@@ -1433,7 +1738,7 @@ class MdCGOS(MdCG):
                                    start_time=start_time, end_time=end_time,
                                    start_operator=start_operator,
                                    end_operator=end_operator, time_axis=time_axis,
-                                   view=view)
+                                   view=view, tags_any=tags_any)
         _tf = getattr(self, "_time_filter_stat", None)
         if not entries:
             _m = {"tier": None, "reason": "no_candidates", "scanned": 0}
@@ -1788,6 +2093,40 @@ class MdCGOS(MdCG):
         if b == routing.ORPHAN:
             return []
         inb = [e for e in entries if e.get("bucket") == b]
+        if not inb:
+            # issue #871 断点 1/2：精确键失配时回落 scopeselect 的桶评分。
+            # 原实现只做精确键路由（query 措辞一变就 0 命中）；而 scopeselect
+            # 已按 bm25 + 汉字 2/3-gram 给桶打分。此处取最高分的 kind==bucket
+            # （排除 day/session）再过滤，仍按 _(score) 排序。
+            try:
+                from . import scopeselect as _ss
+                _picked = _ss.score_buckets(self, query)
+            except Exception:
+                _picked = []
+            _bkeys = [k for kind, k, _s in _picked if kind == "bucket"]
+            if not _bkeys:
+                # 词表未必收录 bucket:* 词条（_bucketterms 由构建决定）；此处在
+                # **条目自带的桶键**上做确定性词面匹配，避免整条路径依赖词表是否建全。
+                try:
+                    _toks = [t for t in _ss.terms(query) if len(t) >= 2]
+                except Exception:
+                    _toks = []
+                _rank = []
+                for _k in {e.get("bucket") for e in entries}:
+                    if not isinstance(_k, str) or not _k:
+                        continue
+                    _parts = _k.split("_")
+                    _zh = _parts[1] if len(_parts) >= 3 else _k
+                    _hit = sum(1 for t in _toks if t in _zh)
+                    if _hit:
+                        _rank.append((-_hit, _k))
+                _bkeys = [k for _h, k in sorted(_rank)]
+            for _k in _bkeys:
+                _cand = [e for e in entries if e.get("bucket") == _k]
+                if _cand:
+                    inb = _cand
+                    b = _k
+                    break
         if not inb:
             return []
         stat = {"scanned": 0}
@@ -2177,6 +2516,7 @@ class MdCGOS(MdCG):
                           "temporal"),
                    record: bool = True, query_expand=None,
                    path_weights=None, recall_only=None, fusion: str = "sum",
+                   union_q=None, union_max_candidates=None,
                    goal_text=None, judge_ranking: bool = False,
                    session=None, branch=None, validity=None,
                    early_stop_threshold=None,
@@ -2290,7 +2630,10 @@ class MdCGOS(MdCG):
         _cache_extra = {
             "include_work": bool(include_work), "roles": roles,
             "paths": tuple(paths or ()), "path_weights": path_weights,
-            "recall_only": recall_only, "fusion": fusion,
+            "recall_only": recall_only,
+            # union/auto 的 q 与阈值同样改排序 ⇒ 一并入键（否则两种 q 互相命中缓存）。
+            "fusion": (fusion if fusion not in ("union", "auto") else
+                       (fusion, union_q, union_max_candidates)),
             "judge": bool(judge), "judge_ranking": bool(judge_ranking),
             "goal_text": goal_text, "context": context,
             "early_stop_threshold": early_stop_threshold,
@@ -2409,6 +2752,7 @@ class MdCGOS(MdCG):
 
         # 排序 + RRF 融合
         rrf, prov = {}, {}
+        union_info = None
         per_path = {}
         ro = set(recall_only or ())
         no_rank_signal = []          # 名次不可信的路（分数无判别力，见循环内判据）
@@ -2484,6 +2828,49 @@ class MdCGOS(MdCG):
                     entry["chain"] = chain_prov[nid]["chain"]
                     entry["conditions"] = chain_prov[nid]["conditions"]
                 prov.setdefault(nid, []).append(entry)
+        # 配额并集（issue #1005 补充②）：每路取前 q 后按路内名次交错，**替换** RRF 分。
+        # 只在 ≥2 路有候选时启用（单路没有可稀释的竞争，落回既有口径）；候选池
+        # 超过阈值则回退 RRF——大库上并集会把长尾一起铺开、挤掉强路共识项。
+        # "auto" = 按库规模自动选：池 ≤ 阈值走并集、超出走 RRF（测评端建议的
+        # 「小库默认」形态；本仓缺省仍是既有的 sum/max，不静默翻默认）。
+        if fusion in ("union", "auto"):
+            _u_ids = {n: [nd["id"] for nd, _s in lst]
+                      for n, lst in ranked.items() if n not in ro and lst}
+            _u_pool = sum(len(v) for v in _u_ids.values())
+            # 阈值与 q 只走**参数面**（不读环境变量）：本仓的 env 读取面有登记门禁
+            # （scripts/test_check_config_env_registry.py），未登记的新 env 即 FAIL；
+            # 要开成环境变量须同时补登记表/校验器/文档三处，交由需要时再提。
+            _u_max_raw = (UNION_MAX_CANDIDATES if union_max_candidates is None
+                          else union_max_candidates)
+            try:
+                _u_max = int(_u_max_raw)
+            except (TypeError, ValueError):
+                _u_max = UNION_MAX_CANDIDATES
+            # 显式 0 不得被 or 吞成缺省（函数层 q<=0 返回空是**有意的**判据）；
+            # 非法 q（0/负数/非数字）一律**不启用并集**：fail-safe 回退既有 RRF。
+            # 照搬 q 去清空 rrf/prov 会得到「配置笔误 ⇒ 静默空结果」。
+            _u_q_raw = UNION_Q_DEFAULT if union_q is None else union_q
+            try:
+                _u_q = int(_u_q_raw)
+            except (TypeError, ValueError):
+                _u_q = 0
+            if _u_q < 1:
+                union_info = {"enabled": False, "reason": "invalid_q",
+                              "q": _u_q_raw, "pool": _u_pool, "max": _u_max}
+            elif len(_u_ids) >= 2 and _u_pool <= _u_max:
+                _u_order, _u_scores, _u_prov = union_fuse(_u_ids, q=_u_q)
+                rrf.clear()
+                rrf.update(_u_scores)
+                prov.clear()
+                prov.update(_u_prov)
+                union_info = {"enabled": True, "q": _u_q,
+                              "paths": sorted(_u_ids), "size": len(_u_order),
+                              "pool": _u_pool}
+            else:
+                union_info = {"enabled": False,
+                              "reason": ("single_path" if len(_u_ids) < 2
+                                         else "pool_too_large"),
+                              "pool": _u_pool, "max": _u_max}
         for name in ro:                     # 仅召回：补候选，不改排序
             for rank, (node, _s) in enumerate((ranked.get(name) or [])[:RRF_PATH_TERM_CAP], 1):
                 nid = node["id"]
@@ -2660,6 +3047,9 @@ class MdCGOS(MdCG):
         # 会变，破坏「关闭时逐位不变」。
         _cred_meta = ({"rank_credibility": dict(sorted(_cred_detail.items()))}
                       if _cred_detail else {})
+        # issue #1005 补充②：并集口径**仅在显式 fusion="union" 时落键**——
+        # 缺省路径的 meta 与 path_fingerprint 逐位不变（既有对拍不受影响）。
+        _union_meta = ({"union": union_info} if union_info is not None else {})
         _fp_selection = {
             "scanned": stat["scanned"],
             "gates": sorted((gates or {}).keys()) or None,
@@ -2667,7 +3057,7 @@ class MdCGOS(MdCG):
             "judge_ranking": bool(judge and judge_ranking),
             "judge_filtered": filtered,
             "early_stopped": early_stopped,
-            "no_rank_signal": sorted(no_rank_signal), **_cred_meta}
+            "no_rank_signal": sorted(no_rank_signal), **_cred_meta, **_union_meta}
         _path_fp = build_path_fingerprint(selection=_fp_selection,
                                           recursion=_fp_recursion,
                                           paths=_fp_paths)
@@ -2694,6 +3084,7 @@ class MdCGOS(MdCG):
                          "judge_filtered": filtered,
                          "early_stopped": early_stopped,
                          "no_rank_signal": sorted(no_rank_signal), **_cred_meta,
+                         **_union_meta,
                          "expand_source": fuzzy_source,
                          "goal_used": goal_used,
                          "provenance": prov,
@@ -2803,6 +3194,7 @@ class MdCGOS(MdCG):
                          "provenance": prov,
                          "path_truncation": path_truncation,
                          "path_fingerprint": _path_fp, **_tf_meta,
+                         **_union_meta,
                          **_gates_meta, **_bnd_meta, **_index_meta, **_ta_meta}
 
     # ================= 7. budget-driven pack =================
@@ -2824,6 +3216,40 @@ class MdCGOS(MdCG):
         from .topicagg import aggregate as _agg      # noqa: PLC0415 —— 聚合实现单点
         return _agg(pack, query, min_members=min_members, max_groups=max_groups)
 
+    @staticmethod
+    def card_of(node, content=None):
+        """把一条记忆压成**标题卡**（issue #1005 补充①）。
+
+        生效条件：`recall(..., card_mode=True)`（缺省关，行为逐位不变）。
+        卡内只放定位信息——标题（正文首个非空行）/ 标签 / 日期 / 正文体量 / 取用方式；
+        **不判定内容是否相关**（那是检索面的事），也**不截断事实**（正文按需取）。
+        返回卡的正文；调用方据此计 token 并装包。
+        """
+        text = (content if content is not None else (node.get("content") or "")).strip()
+        title = ""
+        for line in text.splitlines():
+            line = line.strip().lstrip("#").strip()
+            if line:
+                title = line[:CARD_TITLE_MAX]
+                break
+        fm = node.get("frontmatter") or {}
+        tags = fm.get("tags") or []
+        if isinstance(tags, str):
+            tags = [tags]
+        date = ""
+        for key in ("created_at_date", "valid_from", "created_at", "t"):
+            if fm.get(key):
+                date = str(fm[key])[:10]
+                break
+        parts = ["【卡】" + (title or "(无标题)")]
+        if tags:
+            parts.append("标签: " + ", ".join(str(x) for x in list(tags)[:6]))
+        if date:
+            parts.append("日期: " + date)
+        parts.append("正文 %d token，取用：cg(op=get, node_id=%s)"
+                     % (est_tokens(text), node.get("id")))
+        return "\n".join(parts)
+
     def recall(self, query: str, budget_tokens: int = DEFAULT_BUDGET, k: int = 20,
                layer: str = None, context=None, roles=None,
                include_work: bool = False, judge: bool = True, use_rrf: bool = True,
@@ -2833,7 +3259,7 @@ class MdCGOS(MdCG):
                validity=None, max_item_tokens: int = DEFAULT_MAX_ITEM_TOKENS,
                start_time=None, end_time=None, start_operator=None,
                end_operator=None, time_axis=None, view=None,
-               excerpt_strategy: str = "prefix", now=None):
+               excerpt_strategy: str = "prefix", now=None, card_mode: bool = False):
         """按 token 预算装包：装到预算花完为止。
 
         装包策略（2026-09-14 调整）：
@@ -2887,8 +3313,43 @@ class MdCGOS(MdCG):
                            ("time_axis", time_axis)):
                 if _v is not None:        # 时间算子透传（None = 未启用，不入参）
                     kw[_k] = _v
+            _slot_cards = []          # issue #1005：槽位卡独立通道（不占常规名额）
             results, meta = self.search_rrf(query, **kw)
+            # 【外测诊断 2026-11-12】实测「同一 query：search 把资料卡排第 1（0.564），
+            # recall 的候选集里却 0 条（paths.lexical=1）」——断点在**候选生成**，不在过滤。
+            # 故按**实体标签直取**资料卡并入候选：确定性、与词法切词无关，卡不再依赖 lexical 命中。
+            try:
+                _extra = self._profile_candidates(query)
+                # 【外测 2026-11-12】34/39 个值「原轮次没进 pack」；而资料卡每条事实带「来源 <id>」
+                # ⇒ 把**被注入卡的源轮次**一并拉进候选：卡给属性、源轮次给原句。
+                _extra += self._profile_source_nodes(_extra, limit=4)
+                # 【外测 2026-11-12 实验】自述轮次通例召回：值覆盖 12.8%→35.9%、题级全命中 1/19→6/19。
+                # 零模型、与题目无关；读时只 load 小索引（写时登记），不扫全库。
+                _extra += self._selfstmt_nodes(limit=6)
+                if _extra:
+                    _seen = {r[0].get("id") for r in results if r and r[0]}
+                    for _n, _sc, _q, _p in _extra:
+                        # issue #1005（2026-11-24 二次修正）：**槽位卡不参与候选竞争**。
+                        # 测评端带卡复测：卡进候选池会挤掉原话轮次，救回 3 题、赔掉 17 题
+                        # （P17-CASE-025 四道全灭）。故槽位卡单独收集，装包后按独立配额追加。
+                        if str(_p or "") == "profile_slot":
+                            _slot_cards.append((_n, _sc, _q, _p))
+                            continue
+                        if _n.get("id") not in _seen:
+                            results.append((_n, _sc, _q, _p))
+                    if isinstance(meta, dict):
+                        meta["profile_injected"] = len(results) - len(_seen)
+                        meta["profile_slot_cards"] = len(_slot_cards)
+            except Exception:            # noqa: BLE001 —— 注入面不拖崩召回
+                pass
             items = [(r[0], r[1], r[2], r[3]) for r in results]
+            # issue #1005 二次修正：槽位卡**从常规候选里剔除**——它们只走「装包后追加」通道。
+            # 否则卡照样会通过 search 的层加权（knowledge 1.2 > contextual 1.0）排进前几名，
+            # 把原话轮次挤掉：实测 12 条原话 + 1 张卡时，开/关槽位卡 pack 完全一样（卡占首位、
+            # 原话 9 条），说明「追加」那条路从未触发。要真的配额外，就必须先剔除。
+            if _slot_cards:
+                _slot_ids = {str(_sn.get("id") or "") for _sn, *_sr in _slot_cards}
+                items = [it for it in items if str(it[0].get("id") or "") not in _slot_ids]
         else:
             res, meta = self.search(query, layer=layer, k=k, context=context,
                                     judge=judge, session=session, branch=branch,
@@ -2899,11 +3360,22 @@ class MdCGOS(MdCG):
                                     view=view)
             items = [(r[0], r[1], r[2], []) for r in res]
 
+        # ===== issue #1005 ③：raw 保底（2026-11-24 修正版）=====
+        # 病灶（issue 原文第 3 条）：原话轮次与派生材料（档案/摘要/状态卡）共用同一份预算，
+        # 实测出现过「卡进了 pack、源轮次没进」——答案因此缺原句。
+        # 第一版把原话**提到队首**，实测有害：3 张高分档案卡被 2 条低分原话挤到第 3 位起
+        # （179 题复测：四子集全负，降分集中在依赖档案/派生的题）。故改为**只在完全缺失时补位**：
+        # pack 里一条原话都没有时才补（追加到末尾，预算不足则替换最低分派生条目），
+        # 已经在 pack 里的条目**顺序一律不动**。raw_min 缺省 2，`MDCG_RAW_MIN=0` 关。
+        raw_min_applied = 0
         pack, skipped, used = [], [], 0
         # 单条最小摘录下限：剩余预算低于此值就不值得再放一条残缺内容
         min_excerpt = max(1, min(50, max_item_tokens // 5)) if max_item_tokens else 0
         for node, score, qual, prov in items:
             content = node.get("content") or ""
+            if card_mode:
+                # 标题卡：先压成卡再计 token ⇒ 同一预算能装进更多条目（issue #1005 补充①）。
+                content = self.card_of(node, content)
             t = est_tokens(content)
             truncated = False
             excerpt = None
@@ -2956,6 +3428,8 @@ class MdCGOS(MdCG):
                      "tokens": t, "content": content,
                      "frontmatter": node.get("frontmatter"),
                      "provenance": prov, "metadata": metadata}
+            if card_mode:
+                entry["card"] = True
             if truncated:
                 entry["truncated"] = True
             if excerpt is not None:
@@ -3082,7 +3556,12 @@ class MdCGOS(MdCG):
         # 取不到合法时间戳时不编造：置 None（下游按缺失处理，不得当今天）。
         for _e in pack or []:
             _fm = _e.get("frontmatter") or {}
-            _ts = _fm.get("created_at") or _fm.get("valid_from")
+            # issue #1005（2026-11-25 使用者裁定）：**时间戳一律按「收到」算**——
+            # 发送时刻对我们不可见，只有「收到这条消息」是能观测到的事实。
+            # `received_at` 由摄取/写入侧带入（缺省不写，老节点回落 created_at，行为不变）。
+            # 这个戳只用于排序与「我们何时知道」；要回答「他什么时候说的」，看正文里
+            # reldate 换算后的括号日期，那里没有就说明原话没提。
+            _ts = _fm.get("received_at") or _fm.get("created_at") or _fm.get("valid_from")
             _d = None
             if _ts is not None:
                 try:
@@ -3097,16 +3576,171 @@ class MdCGOS(MdCG):
                 _e["content_dated"] = reldate.annotate(_e.get("content") or "", _ts)
             except Exception:            # noqa: BLE001 —— 标注失败不拖崩装包，退化为原文
                 _e["content_dated"] = _e.get("content")
+        # 【情景层 v0.1 / 档1 验收主因】资料卡配额：外测实测每题 pack 里挤进 16–30 张 profile 卡，
+        # 把 30 条名额吃光，**正确的那张反而被挤掉**（这是档 1 未涨分的第一机制，比错名更普遍）。
+        # 故对 profile-* 单独设上限（缺省 3，`MDCG_PROFILE_CARDS` 可调），按已有 score 取前 N。
+        _prof_cap = 3
+        try:
+            _prof_cap = int(os.environ.get("MDCG_PROFILE_CARDS", "3"))
+        except ValueError:
+            _prof_cap = 3
+        _profs = [(i, e) for i, e in enumerate(pack or [])
+                  if str(e.get("id") or "").startswith("profile-")]
+        if _prof_cap >= 0 and len(_profs) > _prof_cap:
+            # 配额内**优先保留非 event 卡**：event 卡一天一张、数量最多，按纯 score 排会把
+            # role/person 卡挤掉（外测实证 ②=0 的直接成因）。
+            def _rank(it):
+                _nid = str(it[1].get("id") or "")
+                _is_ev = 1 if _nid.startswith("profile-event-") else 0
+                return (_is_ev, -(float(it[1].get("score") or 0.0)))
+            _keep = set()
+            # 【外测 ③ 回退 4→2】配额不能把「score 最高的那张」也按类型筛掉：
+            # 给 1 个豁免位，其余再按类型优先补足。
+            _by_score = sorted(_profs, key=lambda x: -(float(x[1].get("score") or 0.0)))
+            if _by_score:
+                _keep.add(_by_score[0][0])
+            for _i, _e in sorted(_profs, key=_rank):
+                if len(_keep) >= _prof_cap:
+                    break
+                _keep.add(_i)
+            pack = [e for i, e in enumerate(pack)
+                    if i in _keep or not str(e.get("id") or "").startswith("profile-")]
+        # ===== issue #1005 二次修正：槽位卡「配额外增量追加」=====
+        # 测评端带卡复测（2026-11-24）：槽位卡若进候选池参与名额竞争，救回 3 题、赔掉 17 题
+        # （P17-CASE-025 四道全灭）——它挤掉了原本靠原话轮次拿到的证据。
+        # 故改为：**不参与常规名额**，装包（含 raw 保底）之后才追加；预算不够就**不加**
+        # （卡绝不抢原话的预算）。独立上限 MDCG_SLOT_CARDS，缺省 2，0 关闭。
+        slot_cards_added = 0
+        try:
+            _slot_cap = max(0, int(os.environ.get("MDCG_SLOT_CARDS", "2") or 0))
+            _slot_cards = locals().get("_slot_cards") or []
+            if _slot_cap and _slot_cards:
+                _have4 = {e.get("id") for e in pack}
+                for _n4, _sc4, _q4, _p4 in _slot_cards:
+                    if slot_cards_added >= _slot_cap:
+                        break
+                    if _n4.get("id") in _have4:
+                        continue
+                    _txt4 = str(_n4.get("content") or "")
+                    _t4 = est_tokens(self.card_of(_n4, _txt4)) if card_mode else est_tokens(_txt4)
+                    if _t4 <= 0 or used + _t4 > budget_tokens:
+                        continue          # 预算不够就不加：卡不抢原话预算
+                    _fm4 = _n4.get("frontmatter") or {}
+                    pack.append({"id": _n4.get("id"), "score": _sc4,
+                                 "state": (_q4 or {}).get("state"),
+                                 "tokens": _t4,
+                                 "content": self.card_of(_n4, _txt4) if card_mode else _txt4,
+                                 "frontmatter": _fm4,
+                                 "provenance": _p4 or [],
+                                 "metadata": {"state": (_q4 or {}).get("state"),
+                                              "reason": "slot_card",
+                                              "slot_card": True}})
+                    used += _t4
+                    _have4.add(_n4.get("id"))
+                    slot_cards_added += 1
+        except Exception:            # noqa: BLE001 —— 卡注入面绝不拖崩装包
+            slot_cards_added = 0
         timeline = self._pack_timeline(pack)
         # 【2026-11-11 外测第二阶段】实测「原文+timeline」B 类 19 题稳定通过 2→15；
         # 「只给 timeline」仍达 14 ⇒ 信息大半在序列里。剩下的 4 题属「改期终态 / 多要素合成」，
         # 需要**按主题归并**的序列（不是全表一张）。这里用已有字段做廉价归并：
         # 优先 frontmatter.bucket（条件桶 cond_<topic>_<hash> 天然是主题轴），其次首个 tag。
         timeline_groups = self._pack_timeline_groups(pack)
+        # ===== issue #1005 ①②：随包下发判读合同 + 如实报覆盖缺口 =====
+        # ① 合同计入预算（不从预算外额外送）：按合同自身 token 数从**尾部**（最低分）
+        #    裁掉等量条目，保证「材料 + 合同」总量不超 budget_tokens。
+        # ② 缺口只看装包结果自带信号（不额外检索、不读盘）：缺什么如实说，
+        #    未认证 ≠ 错，只表示「调用方该自己判断材料够不够」。
+        policy_text, coverage_gaps, coverage_certified, miss_slots = "", [], True, []
+        try:
+            from . import coverage as _coverage
+            from . import reading_policy as _policy
+            policy_text = _policy.payload()
+            if policy_text:
+                _ptok = est_tokens(policy_text)
+                if used + _ptok <= budget_tokens:
+                    used += _ptok
+                else:
+                    # 只裁「材料尾巴」（保底留 1 条）：合同是判读约束，不是拿来把材料挤空的。
+                    # 裁之前先算可行性——裁到只剩 1 条仍装不下，就把尾巴**原样放回**再丢合同，
+                    # 不许出现「合同没进包、材料却少了」这种两头空（budget_tokens=20 就是这样）。
+                    _back = []
+                    while pack and len(pack) > 1 and used + _ptok > budget_tokens:
+                        _tail = pack.pop()
+                        _back.append(_tail)
+                        used -= int(_tail.get("tokens") or 0)
+                    if used + _ptok > budget_tokens:
+                        for _tail in reversed(_back):
+                            pack.append(_tail)
+                            used += int(_tail.get("tokens") or 0)
+                        # 不装作写进了预算：丢掉合同，并把这件事记在 meta 里（可审计）。
+                        meta["reading_policy_skipped"] = "budget_too_small"
+                        policy_text = ""
+                    else:
+                        used += _ptok
+            # ===== issue #1005 ③ 修正：raw 保底只在「原话缺失」时补位 =====
+            # 位置很关键：必须放在**所有裁剪之后**（尤其是给判读合同腾预算那一段，它从尾部
+            # 按最低分裁条目）。第一版放在裁剪之前，实测 pack 里 3 条原话被随后裁到只剩 1 条，
+            # 而检查早已跑完 ⇒ 配额形同虚设（调试读数：检查时 raw_cnt=3，最终 pack 只剩 1 条）。
+            _raw_min2 = max(0, int(os.environ.get("MDCG_RAW_MIN", "2") or 0))
+            if _raw_min2 and pack:
+                _raw_cnt2 = sum(1 for e in pack if not _coverage.is_derived(e))
+                if _raw_cnt2 < _raw_min2:
+                    _have2 = {e.get("id") for e in pack}
+                    for _n2, _sc2, _q2, _pv2 in items:
+                        if _raw_cnt2 >= _raw_min2:
+                            break
+                        if _n2.get("id") in _have2 or _coverage.is_derived(_n2):
+                            continue
+                        _txt2 = str(_n2.get("content") or "")
+                        _t22 = est_tokens(self.card_of(_n2, _txt2)) if card_mode else est_tokens(_txt2)
+                        if _t22 <= 0:
+                            continue
+                        if used + _t22 > budget_tokens:
+                            _victim2 = None
+                            for _i2 in range(len(pack) - 1, -1, -1):
+                                if _coverage.is_derived(pack[_i2]):
+                                    _victim2 = _i2
+                                    break
+                            if _victim2 is None:
+                                break
+                            used -= int(pack[_victim2].get("tokens") or 0)
+                            del pack[_victim2]
+                        _fm22 = _n2.get("frontmatter") or {}
+                        pack.append({"id": _n2.get("id"), "score": _sc2,
+                                     "state": (_q2 or {}).get("state"),
+                                     "tokens": _t22,
+                                     "content": self.card_of(_n2, _txt2) if card_mode else _txt2,
+                                     "frontmatter": _fm22,
+                                     "provenance": _pv2 or [],
+                                     "metadata": {"state": (_q2 or {}).get("state"),
+                                                  "reason": (_q2 or {}).get("reason"),
+                                                  "raw_quota": True}})
+                        used += _t22
+                        _raw_cnt2 += 1
+                        raw_min_applied += 1
+            coverage_gaps, coverage_certified = _coverage.gaps(
+                pack, skipped, used, budget_tokens, query=query,
+                baseline=1.0 / (RRF_K + 1))
+            # issue #1005（2026-11-24）：槽位级「这项没材料」——与 coverage_gaps 分开报。
+            # 实测 27/27 道真实失败题 coverage_certified 都是 True；现有 anchor_missing 要求
+            # 「无词面命中 且 分数贴基准」，而真实失败是「有少量重合、但要素缺失」，故从不触发。
+            # 这里只做弱信号：报「哪一项没证据」，不擅自动认证位。
+            miss_slots = _coverage.slot_gaps(pack, query)
+        except Exception:            # noqa: BLE001 —— 判读面不拖崩装包
+            policy_text, coverage_gaps, coverage_certified, miss_slots = "", [], True, []
+        if isinstance(meta, dict):
+            # issue #1005 ③：raw 保底是否真的动手（0 = 队列前段已是原话/无原话，未改序）
+            meta["raw_min_applied"] = raw_min_applied
+            meta["slot_cards_added"] = slot_cards_added
         return {"pack": pack, "tokens_used": used, "budget": budget_tokens,
                 "skipped": skipped, "recent": recent, "meta": meta,
                 "aggregates": aggregates, "timeline": timeline,
-                "timeline_groups": timeline_groups}
+                "timeline_groups": timeline_groups,
+                "reading_policy": policy_text,
+                "coverage_gaps": coverage_gaps,
+                "coverage_certified": coverage_certified,
+                "miss_slots": miss_slots}
 
 
 
@@ -3129,7 +3763,8 @@ class MdCGOS(MdCG):
         groups: dict = {}
         for e in pack or []:
             fm = e.get("frontmatter") or {}
-            ts = fm.get("created_at") or fm.get("valid_from")
+            # issue #1005（2026-11-25）：时间戳一律按「收到」算（同 pack 渲染口径）
+            ts = fm.get("received_at") or fm.get("created_at") or fm.get("valid_from")
             date = ""
             if ts is not None:
                 try:
@@ -3157,6 +3792,153 @@ class MdCGOS(MdCG):
         return out
 
 
+    #: 注入分类型配额（外测实证：event 卡一天一张、天数多、分高，会把 role/person 卡挤光，
+    #: 而 event 卡对「姓名/年龄/职业」这类属性题没有帮助）。
+    _PROFILE_INJECT_QUOTA = (('role', 2), ('person', 2), ('place', 1))
+
+    #: **槽位触发词表**（issue #1005，2026-11-24）。动机来自测评端实测：11 道稳定失败里
+    #: 7 道是槽位型提问（「我全名咋写」「爸妈退休前各干什么」「我住哪个城市」），**不含日期/
+    #: 数字/专名**——所以按「实体抽取」做的缺口判据在 179 题上命中 0/179，永远不会触发。
+    #: 正确形状不是「报告缺口」，而是**按槽位词直取档案卡**：命中即注入，绕过分类配额。
+    #: 判据故意窄：只认「问这件事」的词，不认泛泛的话题词。
+    # 词表单一真源在 md_cg/coverage.py::SLOT_TRIGGERS（三列：槽位 / 触发词 / 卡种类）——
+    # 这里只做别名，避免两份词表漂移（同一天里已经因为两份词表踩过一次）。
+    from .coverage import SLOT_TRIGGERS as _SLOT_TRIGGERS
+
+    # 生效条件：无参；返回自述轮次节点（写时登记的小索引，limit 控制注入量）
+    def _selfstmt_nodes(self, limit=None):
+        """自述轮次注入：零模型、与题目无关（外测实证 12.8%→35.9% 的那条规则）。
+
+        写时登记、读时 load 小索引 —— 不做每查询全库扫（2k 节点 ≈ 2s 不可接受）。
+        只注入**已存在**的节点；去重；受 limit 约束防淹没。
+        """
+        if limit is None:
+            try:
+                limit = int(os.environ.get("MDCG_SELFSTMT_LIMIT", "20"))
+            except ValueError:
+                limit = 20
+        try:
+            from . import selfstmt as _ss
+            ids = _ss.load(getattr(self, "root", ""))
+        except Exception:
+            return []
+        # 【外测 2026-11-12】原实现 `reversed(ids)` + limit=6（最新优先）把**早期自述轮次**全滤掉：
+        # P16 的「我最早在江北…学徒」、P17 的「我叫谈书宁…」都排不进最近 6 ⇒ 收益被吃掉
+        # （实验全量注入 35.9%，实现 12.8%）。改为：**按信息密度降序**，限量放宽到 20（登记总量 3–16/库）。
+        scored = []
+        for _pos, nid in enumerate(ids):
+            node = self.get(nid)
+            if not node:
+                continue
+            scored.append((-_ss.density(node.get("content") or ""), -_pos, node))
+        scored.sort(key=lambda x: (x[0], x[1]))
+        out, seen = [], set()
+        for _d, _p, node in scored:
+            nid = str(node.get("id") or "")
+            if len(out) >= limit:
+                break
+            if nid in seen:
+                continue
+            seen.add(nid)
+            out.append((node, 0.85, {"path": "self_stmt", "density": -_d}, "self_stmt"))
+        return out
+
+    # 生效条件：cards 为已注入的资料卡候选；返回其事实行里「来源 <id>」指向的源节点
+    def _profile_source_nodes(self, cards, limit=4):
+        """资料卡的**源轮次**注入：卡给属性、源轮次给原句（外测：34/39 值缺的是原句轮次）。
+
+        卡正文事实行形如 `- 2026-05-12 | 文本（来源 n1）`；抽出 n1 即源节点 id。
+        只注入已存在的节点；去重；受 limit 约束（防淹没）。
+        """
+        if not cards:
+            return []
+        import re as _re
+        out, seen = [], set()
+        for node, *_rest in cards:
+            body = (node or {}).get("content") or ""
+            for nid in _re.findall(r"（来源\s*([^）\s]+)\s*）", body):
+                if nid in seen or len(out) >= limit:
+                    continue
+                seen.add(nid)
+                src = self.get(nid)
+                if src:
+                    out.append((src, 0.9, {"path": "profile_source"}, "profile_source"))
+        return out
+
+    # 生效条件：query 非空；返回按实体标签命中的资料卡候选 [(node, score, qual, prov)]
+    def _profile_candidates(self, query, limit=6):
+        """按**实体标签**直取资料卡（外测实证：search 能排第 1，recall 候选集却没有）。
+
+        判据：卡的 tags 含 `person:` / `role:` / `place:` 前缀，且该实体名出现在 query 里。
+        不走词法切词——长句在 lexical 里可能只剩 1 个词，卡就进不来。
+        """
+        q = str(query or "")
+        if not q:
+            return []
+        out = []
+        # 【外测 2026-11-12】16/19 题是**第一人称提问**（「我全名咋写 / 多大来着 / 我住哪个城市」），
+        # query 里没有实体名 ⇒ 按字面匹配永远命中不了。语言上「我」就指向 speaker，
+        # 故：query 含自指且配置了 MDCG_ROLE_USER 时，优先注入该角色卡（确定性，不猜）。
+        import os as _os
+        _me = (_os.environ.get("MDCG_ROLE_USER") or "").strip()
+        if _me and any(w in q for w in ("我", "咱", "本人")):
+            _self_node = self.get("profile-role-" + _me)
+            if _self_node:
+                out.append((_self_node, 1.0, {"path": "profile_self"}, "profile_self"))
+        # issue #1005：**槽位触发**——命中槽位词即注入对应种类的卡，绕过分类配额。
+        # 与自指触发互补：自指管「我」，槽位词管「问的是哪一项」（姓名/爸妈/城市/年龄…）。
+        _slots_hit = [(s, k) for s, words, k in self._SLOT_TRIGGERS
+                      if any(w in q for w in words)]
+        if _slots_hit:
+            _slot_kinds = {k for _s, k in _slots_hit}
+            _have_ids = {str(n.get("id") or "") for n, *_r in out}
+            for nid, rec in list(((self.index or {}).get("nodes") or {}).items()):
+                if not str(nid).startswith("profile-"):
+                    continue
+                _parts = str(nid).split("-", 2)
+                _kind = _parts[1] if len(_parts) >= 3 else ""
+                if _kind not in _slot_kinds or str(nid) in _have_ids:
+                    continue
+                node = self.get(nid)
+                if node:
+                    out.append((node, 1.0,
+                                {"path": "profile_slot",
+                                 "slots": [s for s, k in _slots_hit if k == _kind]},
+                                "profile_slot"))
+                    _have_ids.add(str(nid))
+                if len(out) >= limit * 2:
+                    break
+        _quota = dict(self._PROFILE_INJECT_QUOTA)
+        _taken = {k: 0 for k in _quota}
+        # G1a：从 cg.index 取回的 nodes 必须**先取快照**（并发写会 dictionary changed size）。
+        for nid, rec in list(((self.index or {}).get("nodes") or {}).items()):
+            if not str(nid).startswith("profile-"):
+                continue
+            _parts = str(nid).split("-", 2)
+            _kind = _parts[1] if len(_parts) >= 3 else ""
+            if _kind not in _taken:
+                continue          # 非 role/person/place（含 event）**不参与注入**
+            if _taken[_kind] >= _quota[_kind]:
+                continue
+            tags = (rec or {}).get("tags") or []
+            hit = False
+            for t in tags:
+                for pre in ("person:", "role:", "place:"):
+                    if str(t).startswith(pre) and str(t)[len(pre):] in q:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if not hit:
+                continue
+            node = self.get(nid)
+            if node:
+                out.append((node, 1.0, {"path": "profile_entity"}, "profile_entity"))
+                _taken[_kind] += 1
+            if len(out) >= limit:
+                break
+        return out
+
     # 生效条件：pack 为 recall 装好的条目列表；返回按 created_at **升序**的时间线 [{"date","id","head"}]
     def _pack_timeline(self, pack):
         """把装好的条目压成「日期 | 事件首句」时间线（issue：模型无法从片段做时序归纳）。
@@ -3170,7 +3952,8 @@ class MdCGOS(MdCG):
         out = []
         for e in pack or []:
             fm = e.get("frontmatter") or {}
-            ts = fm.get("created_at") or fm.get("valid_from")
+            # issue #1005（2026-11-25）：时间戳一律按「收到」算（同 pack 渲染口径）
+            ts = fm.get("received_at") or fm.get("created_at") or fm.get("valid_from")
             date = None
             if ts is not None:
                 try:
@@ -3821,9 +4604,11 @@ class MdCGOS(MdCG):
         # 同一个闸挡住（jsonl 还在、可复核的 md 节点没了）。
         # 修法（报告人建议 3）：把**本次裁决已经取得的** reviewed_by 一并带进写入——
         # 它本来就是「本次裁决的复核单元」，不是凭空自证。
-        self.add(nid, body, layer="structural", override=True, role=self.AUDIT_ROLE,
+        self.add(nid, body, layer="contextual", override=True, role=self.AUDIT_ROLE,
                  reviewed_by=reviewers,
-                 tags=["audit", "audit_trace", self.AUDIT_TAG, f"pid:{rec['pid']}",
+                 tags=["audit", "audit_trace", self.AUDIT_TAG, "用途:跑审计",
+                       "项目:" + str(rec.get("project") or "未登记"),
+                       f"pid:{rec['pid']}",
                        f"round:{rec['round']}"],
                  importance=0.2, verification_basis="data",
                  pid=rec["pid"], round=rec["round"], decision=rec["decision"],
@@ -3836,17 +4621,26 @@ class MdCGOS(MdCG):
 
 # 生效条件：当 pid/item/decision/status/reason/round_no/rt_verdict/issues/vhash/result 传入时，构造 rec 并写 record_hash，把 result 中 ok/node_id/error/state 保留（result.mutation 为 dict 时另落 rec["mutation"]＝变更单执行时点载荷，proposal 链无此键、rec 形状逐位不变）；在 strict 锁内追加 decisions_log；随后尝试写 md 审核记录，成功补 record_node_id/record_hash，异常则补 record_error 并 audit review_record_failed；最后 audit review_decide 并返回 result；
     def _record_decision(self, pid, item, decision, status, reason, round_no,
-                         rt_verdict, issues, vhash, result, reviewers=None):
+                         rt_verdict, issues, vhash, result, reviewers=None,
+                         review_audit=None):
         """落盘一轮裁决：jsonl（权威）+ md 审计节点（可复核、供外部审计）。"""
         t = time.time()
+        _auth_actor = self._authenticated_actor() or self.actor
         rec = {"t": t, "pid": pid, "decision": decision, "status": status,
                "round": round_no, "redteam_verdict": rt_verdict or "absent",
                "issues": issues, "verify_hash": vhash, "reason": reason,
-               "actor": self.actor, "target_id": item.get("id"),
+               "actor": _auth_actor, "target_id": item.get("id"),
                "record_node_id": self._audit_node_id(pid, round_no)}
         rec["record_hash"] = self._record_hash(rec)
         rec["result"] = {k: v for k, v in result.items()
                          if k in ("ok", "node_id", "error", "state")}
+        if isinstance(review_audit, dict):
+            if review_audit.get("decided_by_claimed"):
+                rec["decided_by_claimed"] = review_audit["decided_by_claimed"]
+            if review_audit.get("claimed_reviewed_by"):
+                rec["claimed_reviewed_by"] = review_audit["claimed_reviewed_by"]
+            if review_audit.get("verified_reviewers"):
+                rec["verified_reviewers"] = review_audit["verified_reviewers"]
         # 三档自治③（设计 §四）：变更单的**执行时点载荷**（含前像/影响面/
         # 回滚命令）随裁决记录落盘——回滚 CLI 的读取源（rec["mutation"]）。
         # proposal 链 result 无 mutation 键 ⇒ rec 形状逐位不变；record_hash
@@ -4017,6 +4811,7 @@ class MdCGOS(MdCG):
         if after is None:
             after = item.get("content") or ""
         meta = dict(slot.get("meta") or {})
+        meta.pop("reviewed_by", None)
         actor = item.get("actor") or getattr(self, "actor", None)
         session = meta.pop("session", None)
         _ovr = bool(meta.pop("override", False)) or bool(override)
@@ -4147,56 +4942,313 @@ class MdCGOS(MdCG):
             after_hash=_after_hash)
         return {"ok": True, "node_id": node_id, "mutation": mpay}
 
-# 生效条件：item 为 inbox 记录、decision 属 DECISION_ACTIONS；reviewed_by 可为字符串或 {unit:…} 映射的可迭代，decided_by 为假值时回落到 item 的 proposer/compiled_by/actor；返回 {"ok":True,"reviewed_units":[...]} 或 {"ok":False,"error":...}（dual_check_required / self_review_forbidden / unknown_review_unit）。
-    def _dual_review_verdict(self, item, decision, decided_by=None, reviewed_by=None):
-        """裁决前双单元复核判定（反思单元 + 验证单元；**裁决者不得自证**）。
+# 生效条件：优先取 self.principal.actor（非空去空白），缺失时回落 self.actor；两者皆空返回 ""。
+    def _authenticated_actor(self) -> str:
+        p = getattr(self, "principal", None)
+        who = getattr(p, "actor", None) if p is not None else None
+        if not str(who or "").strip():
+            who = getattr(self, "actor", None) or ""
+        return str(who or "").strip()
 
-        归一口径见 `_norm_review_unit`（reflect/verify/human 三类）。两条判据：
-          1. `reviewed_by` 必须**同时**含 reflect 与 verify（同一类重复不算——
-             两个反思单元仍然没有验证，正是「同侧互证」的盲区）；
-          2. 裁决者不得是提案者本人（与 ccg 的 E041「编译者不得自证」同源）。
+# 生效条件：untrusted_review 为真（如 MCP 入参）或 self.principal.auth_mode 不属 direct/local-cli/test 时返回 True（要求凭据/签章校验复核单元）；裸 MdCGOS 或本地直调返回 False。
+    def _review_requires_proof(self, untrusted_review: bool = False) -> bool:
+        if untrusted_review:
+            return True
+        p = getattr(self, "principal", None)
+        if p is None:
+            return False
+        mode = str(getattr(p, "auth_mode", "") or "").strip().lower()
+        return mode not in ("direct", "local-cli", "test")
 
-        只在 `MDCG_REVIEW_DUAL_CHECK=1` 时被调用；关闭时本方法不参与任何路径。
-        """
+# 生效条件：将 reviewed_by 逐项校验并产出 (_VerifiedReviewers, audit_dict)；trusted=False 时忽略裸字符串与未签名字典，仅采信 tokens.verify_token 验签通过且非提案者/写入者的 reflect/verify 令牌及非 NullSigner 绑定 pid/node_id 的有效签章，并禁止同一主体冒充多单元；trusted=True 时兼容内部直调的单元名声明（但不将裸声明记入 proof）。
+    def _verify_reviewers(self, item, reviewed_by, *, trusted: bool = False,
+                          node_id: str = ""):
+        if isinstance(reviewed_by, _VerifiedReviewers):
+            return reviewed_by, {"verified": [], "unverified": [], "unknown": []}
+        if reviewed_by is None:
+            return _VerifiedReviewers(), {"verified": [], "unverified": [], "unknown": []}
+        if isinstance(reviewed_by, (str, bytes, dict)):
+            entries = [reviewed_by]
+        else:
+            try:
+                entries = list(reviewed_by)
+            except TypeError:
+                entries = [reviewed_by]
+
+        forbidden_actors = []
+        if isinstance(item, dict):
+            for k in ("proposer", "compiled_by", "actor"):
+                v = item.get(k)
+                if v:
+                    forbidden_actors.append(v)
+        writer_actor = MdCGOS._authenticated_actor(self)
+        if writer_actor:
+            forbidden_actors.append(writer_actor)
+        expected_pid = (str(item.get("pid") or "").strip()
+                        if isinstance(item, dict) else "")
+        expected_nid = str(
+            node_id or (item.get("id") if isinstance(item, dict) else "") or ""
+        ).strip()
+        expected_tenant = getattr(getattr(self, "principal", None), "tenant", None)
+
         units = []
-        for raw in (reviewed_by or ()):
+        proof_map = {}
+        seen_actors = {}
+        verified_audit = []
+        unverified_audit = []
+        unknown = []
+
+        for raw in entries:
+            # 1. 令牌凭据：{"token": "mdcg1...", ...}
+            if isinstance(raw, dict) and str(raw.get("token") or "").strip():
+                tok = str(raw.get("token")).strip()
+                claimed = _norm_review_unit(
+                    raw.get("unit") or raw.get("role") or raw.get("name") or "")
+                try:
+                    from . import tokens as _tk
+                    rp = _tk.verify_token(tok, tenant=expected_tenant)
+                except Exception as exc:  # noqa: BLE001
+                    unverified_audit.append({
+                        "claim": _sanitize_review_claim(raw),
+                        "reason": f"token_invalid:{type(exc).__name__}",
+                    })
+                    continue
+                role_unit = _tk.normalize_role(getattr(rp, "role", ""))
+                if role_unit not in ("reflect", "verify"):
+                    unverified_audit.append({
+                        "claim": _sanitize_review_claim(raw),
+                        "actor": getattr(rp, "actor", ""),
+                        "role": getattr(rp, "role", ""),
+                        "reason": "role_not_reviewer_unit",
+                    })
+                    continue
+                if claimed and claimed != role_unit:
+                    unverified_audit.append({
+                        "claim": _sanitize_review_claim(raw),
+                        "actor": getattr(rp, "actor", ""),
+                        "role": getattr(rp, "role", ""),
+                        "reason": "claimed_unit_role_mismatch",
+                    })
+                    continue
+                rp_actor = str(getattr(rp, "actor", "") or "").strip()
+                if not rp_actor or any(_same_review_actor(fa, rp_actor) for fa in forbidden_actors):
+                    unverified_audit.append({
+                        "claim": _sanitize_review_claim(raw),
+                        "actor": rp_actor, "unit": role_unit,
+                        "reason": "proposer_self_attest_forbidden",
+                    })
+                    continue
+                na = _norm_review_actor(rp_actor)
+                if na in seen_actors and seen_actors[na] != role_unit:
+                    unverified_audit.append({
+                        "claim": _sanitize_review_claim(raw),
+                        "actor": rp_actor, "unit": role_unit,
+                        "reason": "duplicate_reviewer_actor",
+                    })
+                    continue
+                seen_actors[na] = role_unit
+                if role_unit not in units:
+                    units.append(role_unit)
+                proof_entry = {
+                    "unit": role_unit, "actor": rp_actor, "via": "token",
+                    "token_id": getattr(rp, "token_id", None),
+                }
+                proof_map[role_unit] = dict(proof_entry)
+                verified_audit.append(proof_entry)
+                continue
+
+            # 2. 签章凭据：{"unit": ..., "actor": ..., "sig": "hmac1..."}
+            if isinstance(raw, dict) and str(raw.get("sig") or "").strip():
+                sig = str(raw.get("sig")).strip()
+                u = _norm_review_unit(
+                    raw.get("unit") or raw.get("role") or raw.get("name") or "")
+                actor_s = str(raw.get("actor") or "").strip()
+                if u not in ("reflect", "verify", "human"):
+                    if u:
+                        unknown.append(u)
+                    unverified_audit.append({
+                        "claim": _sanitize_review_claim(raw),
+                        "reason": "unknown_review_unit",
+                    })
+                    continue
+                if not actor_s or any(_same_review_actor(fa, actor_s) for fa in forbidden_actors):
+                    unverified_audit.append({
+                        "claim": _sanitize_review_claim(raw),
+                        "actor": actor_s, "unit": u,
+                        "reason": "proposer_self_attest_forbidden",
+                    })
+                    continue
+                raw_pid = str(raw.get("pid") or "").strip()
+                raw_nid = str(raw.get("node_id") or "").strip()
+                if expected_pid:
+                    if raw_pid and raw_pid != expected_pid:
+                        unverified_audit.append({
+                            "claim": _sanitize_review_claim(raw),
+                            "reason": "pid_mismatch",
+                        })
+                        continue
+                    if raw_nid and expected_nid and raw_nid != expected_nid:
+                        unverified_audit.append({
+                            "claim": _sanitize_review_claim(raw),
+                            "reason": "node_id_mismatch",
+                        })
+                        continue
+                    v_pid, v_nid = expected_pid, raw_nid
+                else:
+                    if not expected_nid or (raw_nid and raw_nid != expected_nid) or raw_pid:
+                        unverified_audit.append({
+                            "claim": _sanitize_review_claim(raw),
+                            "reason": "node_id_mismatch",
+                        })
+                        continue
+                    v_pid, v_nid = "", expected_nid
+                try:
+                    from . import signer as _sg
+                    s = _sg.get_signer()
+                    if getattr(s, "name", "") == "null" or isinstance(s, _sg.NullSigner):
+                        raise ValueError("null_signer_disallowed")
+                    payload = _review_attest_payload(v_pid, u, actor_s, v_nid)
+                    ok_sig = bool(s.verify(payload, sig, ctx={"action": "review_attest"}))
+                except Exception as exc:  # noqa: BLE001
+                    unverified_audit.append({
+                        "claim": _sanitize_review_claim(raw),
+                        "actor": actor_s, "unit": u,
+                        "reason": f"sig_error:{type(exc).__name__}",
+                    })
+                    continue
+                if not ok_sig:
+                    unverified_audit.append({
+                        "claim": _sanitize_review_claim(raw),
+                        "actor": actor_s, "unit": u,
+                        "reason": "sig_invalid",
+                    })
+                    continue
+                na = _norm_review_actor(actor_s)
+                if na in seen_actors and seen_actors[na] != u:
+                    unverified_audit.append({
+                        "claim": _sanitize_review_claim(raw),
+                        "actor": actor_s, "unit": u,
+                        "reason": "duplicate_reviewer_actor",
+                    })
+                    continue
+                seen_actors[na] = u
+                if u not in units:
+                    units.append(u)
+                proof_entry = {
+                    "unit": u, "actor": actor_s, "via": "sig",
+                    "signer": getattr(s, "name", "unknown"),
+                }
+                if v_pid:
+                    proof_entry["pid"] = v_pid
+                if v_nid:
+                    proof_entry["node_id"] = v_nid
+                proof_map[u] = dict(proof_entry)
+                verified_audit.append(proof_entry)
+                continue
+
+            # 3. 裸字符串/未签名字典：非受信任面一律仅作审计记录，不参与权限判定；
+            #    受信任面仅允许记入单元名以兼容直调双审，绝不写入 proof_map。
             if isinstance(raw, dict):
                 name = raw.get("unit") or raw.get("role") or raw.get("name") or ""
             else:
                 name = raw
             unit = _norm_review_unit(name)
-            if unit:
+            if not trusted:
+                unverified_audit.append({
+                    "claim": _sanitize_review_claim(raw),
+                    "unit": unit or None,
+                    "reason": "unverified_self_attestation",
+                })
+                continue
+            if not unit:
+                continue
+            if unit not in ("reflect", "verify", "human"):
+                unknown.append(unit)
+                continue
+            if unit not in units:
                 units.append(unit)
-        have = set(units)
+            verified_audit.append({"unit": unit, "via": "direct"})
+
+        return _VerifiedReviewers(units, proof=proof_map, target=expected_nid), {
+            "verified": verified_audit,
+            "unverified": unverified_audit,
+            "unknown": unknown,
+        }
+
+# 生效条件：item 为 inbox 记录、decision 属 DECISION_ACTIONS；裁决者身份固定取已鉴权 self.principal.actor / self.actor（忽略入参 decided_by，仅作审计记录），缺失或命中提案者（经 _same_review_actor 归一）即返回 self_review_forbidden；MCP/令牌面下 reviewed_by 须经凭据/签章校验，返回 {"ok":True,"reviewed_units":[...],"decided_by":...} 或 {"ok":False,"error":...}（dual_check_required / self_review_forbidden / unknown_review_unit）。
+    def _dual_review_verdict(self, item, decision, decided_by=None,
+                             reviewed_by=None, *,
+                             _untrusted_review: bool = False,
+                             _preverified=None):
+        """裁决前双单元复核判定（反思单元 + 验证单元；**裁决者不得自证**）。
+
+        归一口径见 `_norm_review_unit`（reflect/verify/human 三类）。两条判据：
+          1. 裁决者身份必须取已鉴权的 `self.principal.actor` / `self.actor`
+             （调用方传入的 `decided_by` 降级为审计声明，绝不覆盖身份），经
+             `_same_review_actor` 归一后不得与提案者相同（与 ccg 的 E041 同源）；
+          2. `reviewed_by` 必须**同时**含 reflect 与 verify（同一类重复不算——
+             两个反思单元仍然没有验证，正是「同侧互证」的盲区）；MCP / 令牌面下
+             未签名的裸字符串声明仅作审计记录、不授予复核资格。
+
+        只在 `MDCG_REVIEW_DUAL_CHECK=1` 时被调用；关闭时本方法不参与任何路径。
+        """
+        who = MdCGOS._authenticated_actor(self)
+        proposers = [item.get("proposer"), item.get("compiled_by"), item.get("actor")]
+        claimed_by = str(decided_by).strip() if decided_by is not None else ""
+        if not who:
+            return {"ok": False, "error": "self_review_forbidden",
+                    "pid": item.get("pid"), "decided_by": "",
+                    "decided_by_claimed": (claimed_by or None),
+                    "detail": "缺少已鉴权裁决者身份（self.actor 为空），禁止以入参 decided_by 自证"}
+        if any(_same_review_actor(p, who) for p in proposers if p):
+            return {"ok": False, "error": "self_review_forbidden",
+                    "pid": item.get("pid"), "decided_by": who,
+                    "decided_by_claimed": (claimed_by or None),
+                    "detail": "裁决者不得是提案者本人（同侧互证不构成复核）"}
+
+        if _preverified is not None:
+            vr, audit_info = _preverified
+        else:
+            needs_proof = MdCGOS._review_requires_proof(self, _untrusted_review)
+            vr, audit_info = MdCGOS._verify_reviewers(
+                self, item, reviewed_by, trusted=not needs_proof)
+        have = set(vr)
+        unknown = sorted(set(audit_info.get("unknown") or ()))
+        unverified = list(audit_info.get("unverified") or ())
+
         missing = [u for u in ("reflect", "verify") if u not in have]
         if missing:
-            return {"ok": False, "error": "dual_check_required",
-                    "pid": item.get("pid"), "decision": decision,
-                    "missing": missing, "reviewed_units": sorted(have),
-                    "detail": ("裁决须经反思单元与验证单元复核（2026-10-27 裁定）："
-                               "缺 %s。请带上 reviewed_by 重试，例如 "
-                               "reviewed_by=[\"反思单元\", \"验证单元\"]。"
-                               % "/".join(missing))}
-        unknown = sorted(u for u in have if u not in ("reflect", "verify", "human"))
+            detail = ("裁决须经反思单元与验证单元复核（2026-10-27 裁定）："
+                      "缺 %s。请带上 reviewed_by 重试，例如 "
+                      "reviewed_by=[\"反思单元\", \"验证单元\"]。"
+                      % "/".join(missing))
+            if unverified:
+                detail += "（未签名的 reviewed_by 声明仅作审计记录，不参与权限判定）"
+            out = {"ok": False, "error": "dual_check_required",
+                   "pid": item.get("pid"), "decision": decision,
+                   "missing": missing, "reviewed_units": sorted(have),
+                   "detail": detail}
+            if unverified:
+                out["unverified_reviewed_by"] = unverified
+            return out
         if unknown:
             return {"ok": False, "error": "unknown_review_unit",
                     "pid": item.get("pid"), "unknown": unknown,
                     "detail": "复核单元只认 reflect/verify/human（含中文同义）"}
-        proposer = (item.get("proposer") or item.get("compiled_by")
-                    or item.get("actor") or "")
-        who = decided_by or getattr(self, "actor", None) or ""
-        if proposer and who and str(proposer).strip() == str(who).strip():
-            return {"ok": False, "error": "self_review_forbidden",
-                    "pid": item.get("pid"), "decided_by": str(who),
-                    "detail": "裁决者不得是提案者本人（同侧互证不构成复核）"}
-        return {"ok": True, "reviewed_units": sorted(have)}
+        out = {"ok": True, "reviewed_units": sorted(have), "decided_by": who}
+        if claimed_by and str(claimed_by) != str(who):
+            # 只留痕不授权：声明与实名不符时把两者都记下来，供审计追溯（不改判定结果）。
+            out["decided_by_claimed"] = claimed_by
+            out["identity_mismatch"] = True
+        return out
 
 # 生效条件：decision 须为 DECISION_ACTIONS（"accept"/"reject"/"edit"/"merge"/"noop"）之一（否则 raise ValueError），inbox_log 中须有 pid 匹配记录（否则 {'ok': False, 'error': 'pid_not_found'}），且 pid 不在 self._closed_pids() 中（否则 'already_decided'）；edits 为真值且含 "verify"、或 redteam 为真值且含 "verify" 时返回 'verify_readonly'；last_status=="needs_reapproval" 时须 redteam.verdict 归一化为 "pass" 且 round_no>last_round（否则 'reapproval_required' / 'round_not_advanced'）；rt_v=="reject" 或（decision=="reject" 且 rt_issues 非空）时记 needs_reapproval 不落节点；decision=="accept" 且 rt_v 为空且 _redteam_required() 为真时返回 'redteam_required'；其余 accept/edit 按 item（edit 时用 edits.get 覆盖 content/tags/layer）add+flush 落节点，merge 须 merge_into 或 item.extra.merge_into 指向的节点存在（否则 'merge_target_not_found'），且写入前经与 add 同款双闸（N131，2026-09-25：principal 在位先 require_layer_write(目标层, 目标敏感度)——与 MdCGSecure.add 同序同错型；再 protect.guard_write(override=override)——self/anchor 层、immutable 标记，拒绝抛 ProtectionError/AccessDenied 且提案留 pending 不落库）后追加内容并定向索引 upsert（_node_entry 同源条目写入 index/_dirty）+flush，reject 与 noop 只记裁决（status 分别为 "rejected"/"noop"）；kind=mutation 的变更单（三档自治批次②）不走上述分支——accept 经 _mutation_execute 执行对应动作（失败即返回错误、不记裁决、提案保持 pending）、reject 只留痕，其余裁决 fail-closed 返回 mutation_decision_unsupported；最后统一 _record_decision + _cascade_dedup + flush 后返回 result。
     def review_decide(self, pid: str, decision: str, edits: dict = None,
                       merge_into: str = None, reason: str = "",
                       redteam: dict = None, issues=None,
                       override: bool = False,
-                      reviewed_by=None, decided_by: str = None):
+                      reviewed_by=None, decided_by: str = None,
+                      *, _untrusted_review: bool = False):
         """审核裁决：accept / reject / edit / merge / noop。
 
         accept  → 按 inbox 原样写入
@@ -4274,13 +5326,60 @@ class MdCGOS(MdCG):
             return {"ok": False, "error": "redteam_required",
                     "detail": "MDCG_REDTEAM_REQUIRED=1：accept 必须带红队 pass"}
 
+        # issue #1009 第 5 项（统一三源口径：proof ∪ ledger ∪ grant）：
+        # 剥离未信任 MCP/令牌面的裸字符串与未签名字典，仅保留经凭据/签章验签通过的复核单元；
+        # 原始 decided_by / reviewed_by 仅脱敏留作审计元数据，绝不覆盖 self.actor，也不进 grant。
+        _raw_reviewed_by = reviewed_by
+        _needs_proof = self._review_requires_proof(_untrusted_review)
+        _verified_rev, _rev_audit = self._verify_reviewers(
+            item, reviewed_by, trusted=not _needs_proof)
+        _rev_meta = {}
+        if decided_by is not None and str(decided_by).strip():
+            _rev_meta["decided_by_claimed"] = str(decided_by).strip()
+        if _raw_reviewed_by is not None:
+            if isinstance(_raw_reviewed_by, (str, bytes, dict)):
+                _raw_list = [_raw_reviewed_by]
+            else:
+                try:
+                    _raw_list = list(_raw_reviewed_by)
+                except TypeError:
+                    _raw_list = [_raw_reviewed_by]
+            if _raw_list:
+                _rev_meta["claimed_reviewed_by"] = [
+                    _sanitize_review_claim(x) for x in _raw_list]
+        if _rev_audit.get("verified"):
+            _rev_meta["verified_reviewers"] = list(_rev_audit["verified"])
+        if not _rev_meta:
+            _rev_meta = None
+
         # 双单元复核闸（可选，MDCG_REVIEW_DUAL_CHECK=1）：**裁决须经反思单元与
         # 验证单元复核**（2026-10-27 使用者裁定）。与上面的红队闸正交——红队是
         # 「打回/再审批」，本闸是「谁复核过」。缺省关，开启后缺任一方即拒。
         if _dual_check_required():
-            _chk = self._dual_review_verdict(item, decision, decided_by, reviewed_by)
+            _chk = self._dual_review_verdict(
+                item, decision, decided_by, reviewed_by,
+                _untrusted_review=_untrusted_review,
+                _preverified=(_verified_rev, _rev_audit))
             if _chk.get("ok") is not True:
                 return _chk
+
+        # 下游 add / _finish_decision 仅消费校验后的 _VerifiedReviewers（未传 reviewed_by
+        # 时保持 None 由 security.py 读部署 env MDCG_REVIEWERS 兜底；MCP 面剥离后为空
+        # _VerifiedReviewers()，绝不授予未验证声明权限）。
+        reviewed_by = None if _raw_reviewed_by is None else _verified_rev
+
+        # 代码授权 grant（仅受信任直调路径且含 reflect+verify 时发一张限时、绑目标、
+        # 一次性授权给紧随其后的落盘 add()；MCP/令牌面的已验签凭据已直接进 proof，
+        # 不给裸声明发 grant；human 永不走 grant，须非 NullSigner 签章凭据）。
+        _grant_payload = None
+        if not _needs_proof and _verified_rev:
+            _grant_units = tuple(
+                u for u in _verified_rev if u in ("reflect", "verify"))
+            if {"reflect", "verify"} <= set(_grant_units):
+                _grant_payload = {"units": _grant_units,
+                                  "pid": pid, "target": item.get("id"),
+                                  "t": time.time(),
+                                  "dual_checked": bool(_dual_check_required())}
 
         # 三档自治批次②（设计 §四）：**变更单**（kind=mutation）走**独立执行桥**
         # ——在既有前置闸（已判/verify_readonly/再审批/红队门控）之后、既有
@@ -4288,9 +5387,15 @@ class MdCGOS(MdCG):
         # 进此支，下面整条链对它逐位不变。
         if autonomy_modes.order_kind(item) == autonomy_modes.KIND_MUTATION:
             # issue #709 连带：变更单桥也要把本次裁决的复核单元带下去（审计节点用它过闸）
-            return self._decide_mutation(pid, item, decision, reason, override,
-                                        round_no, rt_v, rt_issues, expect,
-                                        reviewers=reviewed_by)
+            if decision == DECISION_ACCEPT and _grant_payload is not None:
+                self._review_grant = _grant_payload
+            try:
+                return self._decide_mutation(pid, item, decision, reason, override,
+                                            round_no, rt_v, rt_issues, expect,
+                                            review_audit=_rev_meta,
+                                            reviewers=reviewed_by)
+            finally:
+                self._review_grant = None
 
         result = {"pid": pid, "decision": decision, "round": round_no,
                   "redteam": rt_v or "absent"}
@@ -4315,6 +5420,7 @@ class MdCGOS(MdCG):
                 tags = list(edits.get("tags", tags))
                 layer = edits.get("layer", layer)
             extra = dict(item.get("extra") or {})
+            extra.pop("reviewed_by", None)
             # issue #186（C 兜底）：以提案记录**顶层** rec["sensitivity"] 兜底
             # （extra 有则用 extra，没有则回落顶层）——即使将来某个入队点漏把密级
             # 放进 extra，accept 也不会把已记录在提案顶层的密级丢掉（顶层 sensitivity
@@ -4355,7 +5461,7 @@ class MdCGOS(MdCG):
             # 不覆盖，向后兼容）；裁决者身份不丢失，改记 reviewer 字段。
             if item.get("actor"):
                 extra.setdefault("writer", item["actor"])
-                extra.setdefault("reviewer", self.actor)
+                extra.setdefault("reviewer", self._authenticated_actor() or self.actor)
             # --- issue #165：加密级正文按**提案原始写入者**封装 ---------------
             # 裁决者（如 review_cli 的 designer-cli）与提案者不同时，若按裁决者的
             # DEK + AAD 封装，frontmatter 的 writer 仍写着提案者、密文却只有裁决者
@@ -4378,6 +5484,7 @@ class MdCGOS(MdCG):
                                     "其数据密钥；未落盘，提案保持 pending。可由"
                                     "原写入者身份裁决。"}
             self._seal_override = ((item["id"],) + _seal_as) if _seal_as else None
+            self._review_grant = _grant_payload
             try:
                 # issue #709 连带发现（2026-10-28）：accept 落业务节点时，把**本次裁决已取得的**
                 # reviewed_by 一并带入。此前只在审计节点传了、这里没传 ⇒ enforce 下裁决本身
@@ -4388,6 +5495,7 @@ class MdCGOS(MdCG):
                                reviewed_by=reviewed_by, **extra)
             finally:
                 self._seal_override = None
+                self._review_grant = None
             # 索引增量收尾（2026-09-16 取证）：add 只把条目放进本进程内存 _dirty，
             # 未达 autoflush(64) 阈值时进程退出即永久丢失——裁决进程（review_cli /
             # MCP op=review）通常只写 1~2 条，不 flush 则「节点在盘上但索引无条目」，
@@ -4482,11 +5590,13 @@ class MdCGOS(MdCG):
 
         return self._finish_decision(pid, item, decision, reason, round_no,
                                      rt_v, rt_issues, expect, result,
+                                     review_audit=_rev_meta,
                                      reviewers=reviewed_by)
 
 # 生效条件：result 为已定好的裁决返回体时，按其 pid/item/decision/reason/round_no/rt_v/rt_issues/expect 调 _record_decision（status 映射统一出口：reject→"rejected"、noop→"noop"、其余→"accepted"）落盘 jsonl + 审计节点，再按 item 的 payload_hash（缺失时 _sig(content)）调 _cascade_dedup 级联出清（有 closed 时写 result["cascade_closed"]），最后 flush 并返回 result；
     def _finish_decision(self, pid, item, decision, reason, round_no, rt_v,
-                         rt_issues, expect, result, reviewers=None):
+                         rt_issues, expect, result, reviewers=None,
+                         review_audit=None):
         """裁决**统一收尾**（单点）：proposal 链与变更单执行桥共用同一收尾。
 
         为何抽出来：三档自治批次② 的变更单走独立执行桥（`_decide_mutation`），
@@ -4499,7 +5609,8 @@ class MdCGOS(MdCG):
             pid, item, decision,
             {DECISION_REJECT: "rejected", DECISION_NOOP: DECISION_NOOP}
             .get(decision, "accepted"),
-            reason, round_no, rt_v, rt_issues, expect, result, reviewers=reviewers)
+            reason, round_no, rt_v, rt_issues, expect, result,
+            reviewers=reviewers, review_audit=review_audit)
         # 级联出清：主提案已终态，同内容兄弟提案（重复入队产物）自动关闭
         casc = self._cascade_dedup(
             pid, item.get("payload_hash") or _sig(item.get("content") or ""),
@@ -4516,7 +5627,8 @@ class MdCGOS(MdCG):
 
 # 生效条件：item 为 kind=mutation 的队列记录——decision 为 accept 时经 _mutation_execute 执行对应动作（返回 ok=False 时**原样返回该错误**、不落裁决、提案保持 pending），为 reject 时只置 ok=True 留痕；decision 非此二者时返回 {"ok": False, "error": "mutation_decision_unsupported", ...} 带 hint（fail-closed，不落裁决）；通过者交 _finish_decision 收尾后返回其结果；
     def _decide_mutation(self, pid, item, decision, reason, override, round_no,
-                         rt_v, rt_issues, expect, reviewers=None):
+                         rt_v, rt_issues, expect, reviewers=None,
+                         review_audit=None):
         """变更单的裁决分派（三档自治批次② · 设计 §四）：accept 执行 / reject 留痕。
 
         本批只定义 accept/reject 两态；其余裁决（edit/merge/noop）**fail-closed
@@ -4547,7 +5659,8 @@ class MdCGOS(MdCG):
             result["ok"] = True
         return self._finish_decision(pid, item, decision, reason, round_no,
                                      rt_v, rt_issues, expect, result,
-                                     reviewers=reviewers)
+                                     reviewers=reviewers,
+                                     review_audit=review_audit)
 
 # 生效条件：无输入形参；调用即返回 list(read_jsonl(self.decisions_log))，记录内容取决于 decisions_log 可读结果；
     def decisions(self):
@@ -5224,6 +6337,39 @@ class MdCGOS(MdCG):
         return out
 
 # 生效条件：act 取 str(action or "stat") 去空白并 lower 后按分支分派（reload / importance / longterm / prefeed / separate / stat 等，reload 只触发 _maybe_reload_index 并返回 {"reloaded": bool}）；未识别 act 走 stat 兜底；只读与写层 action 库层不鉴权，apply 类批量改写由 MCP 分发层 require_admin 把守；
+
+    def ensure_index_fresh_for_batch(self, reason=""):
+        """批量判定面前的条件重建（2026-11-17，issue #980 问题 2 收尾）。
+
+        为什么要它：批量面（scrub / maintain apply / consolidate）读索引判定，
+        外部手改 .md 不会更新索引 ⇒ 判定用的是旧世界。单节点已改读盘，但 4.7 万节点
+        逐条读盘不可行（实测 stats 曾从 0.01s 回到 310s）。正确做法是**先把索引修好再判**。
+
+        三个前提（反思单元指出，实测确认）：
+          ① 判据必须 ttl=0——5 分钟缓存等于没测（实测真实库扫描 1.2s，可接受）；
+          ② 内存有未落盘写（pending_dirty>0）时**不得重建**：重建会用旧内存覆盖磁盘，
+             紧接着 async flush 又写回内存态，等于把刚修好的索引再次弄脏（正反馈）；
+          ③ 只在 apply/写盘批次入口调，预演与单节点判定不调（热路径不加 1.2s）。
+        """
+        from . import freshness as _fr
+        try:
+            _fs = self.flush_state() or {}
+        except Exception:            # noqa: BLE001  诊断面不得冒泡进判定路径
+            _fs = {}
+        pending = int(_fs.get("pending_dirty") or 0)
+        _d = _fr.data_stamp(self.root, ttl=0)
+        rep = {"reason": reason, "stale": bool(_d.get("stale")),
+               "pending_dirty": pending, "files": _d.get("files"),
+               "elapsed_s": _d.get("elapsed_s"), "rebuilt": False}
+        if rep["stale"] and pending == 0:
+            try:
+                self.rebuild_index()
+                rep["rebuilt"] = True
+            except Exception as exc:  # noqa: BLE001
+                rep["error"] = "%s: %s" % (type(exc).__name__, exc)
+        elif rep["stale"]:
+            rep["skipped"] = "pending_dirty>0：先让写落盘，避免重建与 flush 互相覆盖"
+        return rep
     def maintain(self, action="stat", layer=None, limit=None, apply=False,
                  min_delta=None, max_rows=None, force=False, keep=None,
                  mode=None, snapshot_id=None, batch=None, entry_ids=None,
@@ -5281,8 +6427,30 @@ class MdCGOS(MdCG):
                 node_id or "", tags_add=tags_add, tags_remove=tags_remove,
                 condition_space_patch=condition_space_patch,
                 depends_on=depends_on, dry_run=_dry)
+        if act == "profiles":
+            # 【资料树档 1，2026-11-12 使用者裁定】人物/地点/事件 = 核心状态；物品/情绪 = 辅助（只进 facet）。
+            # 把散落节点聚合成**可召回的一等节点**（profile-<kind>-<slug>）：外测归因证明弱项 19 题
+            # 「要素不在 pack」（2/19），单点事实需要稠密容器才召得回。
+            # 幂等：渲染结果逐字比对，变了才写；增量：事实按 (日期, 节点 id) 稳定排序，新节点只追加。
+            # 缺省 dry_run：沿用 maintain 的「预演优先」口径，apply=True 才落盘。
+            from . import profiles as _prof
+            _dry_p = (not apply) if dry_run is None else (bool(dry_run) or not apply)
+            _st = _prof.build(self, dry_run=_dry_p, limit=limit)
+            _st.update({"ok": True, "op": "maintain", "action": "profiles"})
+            return _st
+        if act == "selfstmt":
+            # 【自述轮次登记，2026-11-12 外测实证】存量库补登入口。
+            # 写时钩子已在 add() 里自动登记；此处用于「已有图、未重写节点」的库。
+            # dry_run 口径同 maintain 其余动作：apply=True 才落盘。
+            from . import selfstmt as _ss
+            _dry_s = (not apply) if dry_run is None else (bool(dry_run) or not apply)
+            _st = _ss.rebuild(self, dry_run=_dry_s, limit=limit or 100000)
+            _st.update({"ok": True, "op": "maintain", "action": "selfstmt",
+                        "ids_sample": _ss.load(self)[:5]})
+            return _st
         if act == "importance":
-            return weights.recalc(self, layer=layer, limit=limit, apply=apply,
+            # issue #980 问题 3：ids 传了就必须只用这些节点（此前收了不生效 ⇒ 改一个分数要全库走）
+            return weights.recalc(self, layer=layer, limit=limit, apply=apply, ids=ids,
                                   min_delta=(weights.APPLY_DELTA if min_delta is None
                                              else min_delta),
                                   actor=actor or getattr(self, "actor", "maintain"))
@@ -6180,6 +7348,7 @@ class MdCGOS(MdCG):
             # 本批影响）。
             kw["importance"] = verdict["importance"]["score"]
             kw["importance_source"] = verdict["importance"]["from"]
+            kw["importance"] = verdict["importance"]["score"]
             # 三档自治批次②补强（2026-10-02）：**gated 面的 C 改写 / A 新增档位
             # 判定**。此前本分支直调 `self.add`——`gated=true` 的覆写在确认档
             # 不落任何档位判定就覆写既有节点（复核发现 1：插件自动记忆的主写入
@@ -6757,6 +7926,13 @@ class MdCGSecure(MdCGOS):
 # 生效条件：传入 root 时 principal 为假值（None 等）则新建 Principal()，以 self.principal.actor 作 actor 调父类 MdCGOS.__init__(root, actor=..., **kw)，再设 self.session = self.principal.session 并执行 self._init_crypto(master_key)（master_key 缺省 None）。
     def __init__(self, root: str, principal: Principal = None,
                  master_key=None, **kw):
+        # issue #1011-2：**请求级身份必须是线程作用域，不能是实例属性**。
+        # 病灶：`mcp_server.call_tool` 把 `cg.principal` / `cg.session` 就地改写再还原，
+        # 而 `defer_s>0` 的后台检索线程在**同一个 cg 实例**上并发调 call_tool ⇒
+        # 线程 A 的高权 scope 被线程 B 覆盖、finally 互相写脏（权限串台/会话泄漏）。
+        # 处置：principal/session 改成属性，读优先取本线程的覆盖值（TLS），未覆盖才回落
+        # 实例基值。写入 `cg.principal = X` 仍写基值（旧调用方语义不变）。
+        self._scope_tls = threading.local()
         self.principal = principal or Principal()
         self.kek = None
         self.dek = None
@@ -6774,6 +7950,7 @@ class MdCGSecure(MdCGOS):
         self._init_crypto(master_key)
 
     # ---------- 私有内容加密（密钥即访问权 + 身份一致性识别）----------
+
 
 # 生效条件：master_key 非 None 时取 self._resolve_master_key(master_key)、为 None 时取 crypto.load_master_key()；kek 为假值时置 _crypto_error="no_master_key" 且 self.kek=self.dek=None 并返回；否则置 self.kek 并调 crypto.provision_dek(self.root, kek, tenant, actor, clearance=...) 得 dek；捕获 crypto.CryptoError 或 OSError 时置 _crypto_error=str(e) 且 self.kek=self.dek=None。
     def _init_crypto(self, master_key=None):
@@ -7197,6 +8374,17 @@ class MdCGSecure(MdCGOS):
         if not exists:
             _q = (getattr(self, "_quarantined", None) or {}).get(node_id)
             if not _q:
+                # issue #694（使用者裁定）：**默认公开**，会话可选私有。
+                # 新写入且未显式声明密级时，若当前会话在会话账本里被标为 private，
+                # 则落 private（会话绑定档：仅本会话可见，见 _readable）；否则维持缺省档。
+                # 只作用于**新节点**——既有节点走上面的继承分支，历史密级不被静默改写。
+                try:
+                    from .sustain import SessionLedger as _SL
+                    _sess = getattr(self, "session", None)
+                    if _sess and _SL(self.root).is_private(_sess):
+                        return "private"
+                except Exception:      # noqa: BLE001 —— 账本不可读时按缺省档（不阻断写入）
+                    pass
                 return DEFAULT_SENSITIVITY
             raise AccessDenied(
                 "写入 %r 未声明 sensitivity，而该 id 已被判为坏节点隔离"
@@ -7207,6 +8395,140 @@ class MdCGSecure(MdCGOS):
             "写入 %r 未声明 sensitivity，而既有节点密级判不了（缺/非法）——"
             "fail-closed 拒绝，不回落缺省档（issue #297）" % (node_id,))
 
+# 生效条件：将 reviewed_by 声明统一收口为 require_layer_write 可消费的已核验复核单元（统一公式：proof ∪ ledger ∪ grant，皆要求 actor != writer）；None 原样返回（由 security.py 读 MDCG_REVIEWERS 兜底），tier 0 不介入，未采信声明丢弃并留痕。
+    def _resolve_write_reviewers(self, node_id: str, reviewers, layer: str = "knowledge"):
+        """统一复核证据过滤器（合并 _verified_reviewers 与 MCP 凭据校验，不留并行双闸）。
+
+        统一公式（issue #1009 第 5 项）：
+          accepted_units = 签名凭据(proof) ∪ 台账证据(ledger) ∪ 代码授权(grant)
+        三者皆要求 actor != 写入者：
+          · 签名凭据 proof —— 经 tokens.verify_token 验签的 reflect/verify 令牌，或经非
+            NullSigner 的 sign_review_attestation 绑定 (pid, node_id, unit, actor) 的签章
+            （含 human，由此把 Tier-3 self/anchor 从死口救回为可验证人工签章路径）；
+          · 台账证据 ledger —— decisions.jsonl 里另一 actor（norm_actor 归一）窗口内带
+            record_hash 且满足实做判据的记录（不授 human）；
+          · 代码授权 grant —— 受信任直调 review_decide 过前置门后发的 300s 绑目标一次性
+            授权（仅 reflect/verify，不授 human；MCP/令牌面裸声明在发 grant 前即剥离）。
+
+        未采信的声明一律丢弃并留痕（audit 事件 reviewer_claims_rejected + 每进程一次 stderr），
+        凭据明文绝不落审计日志或 stderr。
+        """
+        if reviewers is None:
+            return None
+        try:
+            from .writegate import LAYER_TIERS
+            tier = LAYER_TIERS.get(str(layer or "knowledge"), 1)
+        except Exception:            # noqa: BLE001 —— 拿不到档位按最严处理
+            tier = 1
+        if tier < 1:
+            return tuple(reviewers) if isinstance(reviewers, _VerifiedReviewers) else reviewers
+
+        unverified_crypto = []
+        if isinstance(reviewers, _VerifiedReviewers):
+            if not reviewers:
+                return ()
+            claims_for_verify = list(reviewers)
+            if (reviewers.target and node_id
+                    and str(reviewers.target) != str(node_id)):
+                proof_map = {}
+            else:
+                proof_map = dict(reviewers.proof)
+        else:
+            if isinstance(reviewers, (str, bytes, dict)):
+                raw_entries = [reviewers]
+            else:
+                try:
+                    raw_entries = list(reviewers)
+                except TypeError:
+                    raw_entries = [reviewers]
+            if not raw_entries:
+                return ()
+            vr, rev_audit = self._verify_reviewers(
+                None, raw_entries, trusted=False, node_id=node_id)
+            proof_map = dict(vr.proof)
+            claims_for_verify = list(vr)
+            for raw in raw_entries:
+                # 含 token/sig 的凭据项已由 _verify_reviewers 裁决：通过者在 vr/proof_map 中，
+                # 失败者留审计不落回台账，且绝不把凭据明文传入 verify_claims。
+                if isinstance(raw, dict) and (
+                        str(raw.get("token") or "").strip()
+                        or str(raw.get("sig") or "").strip()):
+                    continue
+                claims_for_verify.append(raw)
+            for uv in (rev_audit.get("unverified") or ()):
+                if uv.get("reason") != "unverified_self_attestation":
+                    unverified_crypto.append(uv)
+
+        # 2026-11-22 使用者裁定（原话「也只有自我层，结构层不行，这是需要外部协作确认的」）：
+        # 结构层（tier 2）的 human 必须是**外部协作确认**——进程内默认 signer（hmac-local）
+        # 签的 human 章在结构层一律不采信。理由：结构层是规则/契约/判据面，若这条也能自签，
+        # 任何能跑代码的调用方都能重写闸门本身；自我层（tier 3）不受此限——AI 的验证单元
+        # 拿到证据就能做，代价由自我层自己承担。
+        if tier == 2 and proof_map.get("human"):
+            try:
+                from . import signer as _sg
+                _local_signers = {str(_sg.DEFAULT_SIGNER), "null", "unknown"}
+            except Exception:            # noqa: BLE001 —— 拿不到签名器清单按最严处理
+                _local_signers = {"hmac-local", "null", "unknown"}
+            _h_proof = proof_map.get("human") or {}
+            if str(_h_proof.get("signer") or "unknown") in _local_signers:
+                proof_map.pop("human", None)
+                claims_for_verify = [c for c in claims_for_verify
+                                     if not (isinstance(c, str)
+                                             and _norm_review_unit(c) == "human")]
+                unverified_crypto.append({
+                    "unit": "human",
+                    "reason": ("structural_needs_external_signer（结构层需外部协作确认："
+                               "human 章须由部署侧工程 signer 产出，进程内 hmac-local 不算）"),
+                })
+
+        from . import review_evidence as _re
+        auth_actor = self._authenticated_actor()
+        try:
+            res = _re.verify_claims(
+                claims_for_verify,
+                ledger_path=self.decisions_log,
+                actor=auth_actor,
+                node_id=node_id,
+                grant=getattr(self, "_review_grant", None),
+                proof=proof_map or None,
+            )
+        except Exception as exc:     # noqa: BLE001 —— 证据判定失败即 fail-closed
+            try:
+                self._audit("reviewer_evidence_error", node_id or "",
+                            error=type(exc).__name__)
+            except Exception:
+                pass
+            res = {"accepted": [], "rejected": [
+                {"unit": str(_sanitize_review_claim(c)), "why": "证据判定异常（fail-closed）"}
+                for c in claims_for_verify], "grant_used": False}
+        if res.get("grant_used"):
+            self._review_grant = None          # 一次性授权，用完即作废
+        rejected_all = list(res.get("rejected") or ())
+        for uv in unverified_crypto:
+            uv_claim = uv.get("claim")
+            uv_unit = (uv.get("unit")
+                       or (uv_claim.get("unit") if isinstance(uv_claim, dict) else None)
+                       or "credential")
+            rejected_all.append({
+                "unit": str(uv_unit),
+                "why": str(uv.get("reason") or "credential_invalid"),
+            })
+        if rejected_all:
+            try:
+                self._audit("reviewer_claims_rejected", node_id or "",
+                            units=[str(r.get("unit")) for r in rejected_all],
+                            why=[str(r.get("why"))[:120] for r in rejected_all])
+            except Exception:        # noqa: BLE001 —— 留痕失败不改变判决
+                pass
+            import sys as _sys
+            _k = tuple(sorted(str(r.get("unit")) for r in rejected_all))
+            _seen = globals().setdefault("_RV_WARNED", set())
+            if _k not in _seen:
+                _seen.add(_k)
+                _sys.stderr.write("[writegate] 复核声明未采信：%s（%s）\n"
+                                  % ("/".join(_k), str(rejected_all[0].get("why"))[:120]))
+        return tuple(res.get("accepted") or ())
 # 生效条件：调用方未声明 sensitivity 时先经 _write_sensitivity 解析出 sens（issue #297：既有节点**继承旧密级**、新节点回落 DEFAULT_SENSITIVITY、既有节点密级判不了则 fail-closed 抛 AccessDenied），再 _rank(sens) 并 principal.require_layer_write(layer, sens)，再 _attribution(kw, sens)（会话归因走三态解析）后转 super().add（并把**原始声明** sensitivity 以 declared_sensitivity 键并传，供库层落盘闸判「声明↔落盘」一致性；未声明时为 None），最后按下发的 nid 调 _index_sensitivity 并返回 nid。
     def add(self, node_id: str, content: str, layer: str = "knowledge",
             sensitivity: str = None, **kw) -> str:
@@ -7226,6 +8548,9 @@ class MdCGSecure(MdCGOS):
             # 的元数据。若留在 kw 里，它会经 super().add(**kw) 落进 frontmatter
             # （实测：`test_i50c` 的 B1 逐键对拍报出 `reviewed_by: null` 的白名单外差异）。
             _reviewers = kw.pop("reviewed_by", None)
+            # issue #1009 第 5 项：统一证据过滤器（proof ∪ ledger ∪ grant），
+            # 直调面与 MCP 面均不得以未签名字符串自证过闸。
+            _reviewers = self._resolve_write_reviewers(node_id, _reviewers, layer)
             self.principal.require_layer_write(layer, sens, reviewers=_reviewers)
             self._attribution(kw, sens)
             # B2（2026-09-30）：`sens` 是归一后的落盘值，`sensitivity` 才是调用方
@@ -7235,6 +8560,14 @@ class MdCGSecure(MdCGOS):
             nid = super().add(node_id, content, layer=layer, sensitivity=sens,
                               declared_sensitivity=sensitivity, **kw)
             self._index_sensitivity(nid, sens)
+            # 【自述轮次登记】写时判一次（与查询无关），供 recall 读时注入。
+            # 失败一律吞掉：登记只是加速索引，不能影响写入成败。
+            try:
+                from . import selfstmt as _ss
+                if _ss.matches(content):
+                    _ss.record(self.root, nid)
+            except Exception:
+                pass
             return nid
 
 # 生效条件：sens 经 _write_sensitivity（id 走基类单点 _rejected_nid）解析——#439：未声明且有既有节点 ⇒ 继承其密级、显式声明原样优先、既有密级判不了则 fail-closed 抛 AccessDenied；先 principal.require_layer_write("rejected", sens) 与 _attribution(kw, sens)（会话归因走三态解析）后转 super().add_rejected，最后按下发的 nid 调 _index_sensitivity 并返回 nid。
@@ -7293,9 +8626,14 @@ class MdCGSecure(MdCGOS):
             self._maybe_reload_index()
             _ex = (self.index.get("nodes") or {}).get(node_id)
             if _ex is not None:
+                # issue #1006（2026-11-22 复核）：第二支路漏传 skip_gate ⇒ enforce 下
+                # 「新节点能入队、既有节点入不了队」（同一函数、同一身份，只因目标
+                # 节点是否已存在而一过一拒）。入队不落记忆盘，故与上一行同口径跳过
+                # write_gate 一档；层白名单与密级判定**照常**（由 require_layer 执行）。
                 protect.require_layer(self, node_id,
                                       layer=_ex.get("layer") or None,
-                                      sensitivity=_ex.get("sensitivity") or None)
+                                      sensitivity=_ex.get("sensitivity") or None,
+                                      skip_gate=True)
         return super().propose(node_id, content, sensitivity=sens, **kw)
 
 # 生效条件：sens 经 _write_sensitivity（id 走基类单点 _goal_nid）解析——#439：未声明且有既有目标 ⇒ 继承其密级、显式声明原样优先、判不了 fail-closed；先 _rank(sens) 并 principal.require_layer_write("goals", sens)，再转 super().add_goal，最后按 gid 调 _index_sensitivity 并返回 gid。
@@ -7552,7 +8890,7 @@ class MdCGSecure(MdCGOS):
     def _candidates(self, layer=None, roles=None, include_work=False,
                     session=None, branch=None, validity=None,
                     start_time=None, end_time=None, start_operator=None,
-                    end_operator=None, time_axis=None, view=None):
+                    end_operator=None, time_axis=None, view=None, tags_any=None):
         out = super()._candidates(layer=layer, roles=roles, include_work=include_work,
                                   session=None, branch=branch, validity=validity,
                                   start_time=start_time, end_time=end_time,

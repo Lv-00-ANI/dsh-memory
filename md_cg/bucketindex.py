@@ -51,12 +51,18 @@ def _fm(rec):
 
 
 def build(store, write=True, with_content=False, content_limit=400):
-    """从索引面重建两个桶。返回 {days, sessions, nodes, unattributed}。"""
+    """从索引面重建桶。返回 {days, sessions, purposes, projects, nodes, unattributed}。
+
+    purposes 是「用途」副键（goal-caf158e5）：来自写时标签「用途:xx」，纯增量，
+    不进词表，故不影响既有检索打分与桶名。
+    """
     idx = getattr(store, "index", {}) or {}
     content_terms = 0
     nodes = idx.get("nodes") or {}
     days = {}
     sessions = {}
+    purposes = {}
+    projects = {}
     unattributed = 0
     for nid, rec in nodes.items():
         fm = _fm(rec)
@@ -67,6 +73,17 @@ def build(store, write=True, with_content=False, content_limit=400):
         if sid == UNATTRIBUTED:
             unattributed += 1
         sessions.setdefault(sid, []).append(nid)
+        # 用途副键（goal-caf158e5 第②步）：从**写时打的「用途:xx」标签**取，
+        # 不读 session（实测 remember 路径会话归属会丢），也不靠内容关键词。
+        # **纯增量**：只多一个 purposes 映射，不进 terms/skel 词表 ⇒ 既有打分与桶名零变化。
+        for _t in (fm.get("tags") or []):
+            _ts = str(_t)
+            if _ts.startswith("用途:"):
+                purposes.setdefault(_ts, []).append(nid)
+            elif _ts.startswith("项目:"):
+                # 项目副键（goal-caf158e5）：**主归属**用项目（工作区）——实测节点无 workspace 字段、
+                # 会话归属也不落盘，故只能从写时标签「项目:xx」取；同样纯增量，不进词表。
+                projects.setdefault(_ts, []).append(nid)
     # 桶词表：{bucket_key: {term: 次数}} —— 供 scopeselect 打分（查询期只做字典运算）
     terms = {}
     skel = {}
@@ -106,6 +123,9 @@ def build(store, write=True, with_content=False, content_limit=400):
             for t in toks[:content_limit]:
                 bag[t] = bag.get(t, 0) + 1
     out = {"content_enriched": content_terms, "days": len(days), "sessions": len(sessions),
+           # 用途副键计数（goal-caf158e5）：纯增量，只多一个读数，不改既有键与词表
+           "purposes": len(purposes),
+           "projects": len(projects),
            "nodes": len(nodes), "unattributed": unattributed}
     if write:
         root = getattr(store, "root", None)
@@ -117,6 +137,8 @@ def build(store, write=True, with_content=False, content_limit=400):
                 with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
                     json.dump(data, fh, ensure_ascii=False)
                 os.replace(tmp, path)
+            # 构建统计落盘（含 purposes / projects 副键计数）：读面 info 由此取，零重算。
+            _write_meta(store, out, time.time())
     return out
 
 
@@ -163,6 +185,24 @@ def _meta_path(store):
     return os.path.join(root, META_FILE) if root else None
 
 
+def last_stats(store):
+    """读取上次构建的统计（含 purposes / projects 副键计数）；缺失或损坏返回 {}。
+
+    为什么要它：副键计数此前只作为 build() 的返回值**算完即丢**，
+    读面（cg op=info）看不到；而元数据文件本来就由 build() 写入，故直接读它，
+    不新增文件、不重算全库。
+    """
+    p = _meta_path(store)
+    if not p or not os.path.exists(p):
+        return {}
+    try:
+        with open(p, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, json.JSONDecodeError, TypeError):
+        return {}
+
+
 def last_build_ts(store):
     p = _meta_path(store)
     if not p or not os.path.exists(p):
@@ -189,6 +229,11 @@ def _write_meta(store, stats, ts):
         pass
 
 
+def _age_round(age_h):
+    """age_h is None when the index has never been built -- round(None, 2) raises."""
+    return None if age_h is None else round(age_h, 2)
+
+
 def maybe_auto_rebuild(store, interval_h=None, background=True):
     """每日收尾式自动重建：距上次重建超过 interval 小时才重建。
 
@@ -207,11 +252,19 @@ def maybe_auto_rebuild(store, interval_h=None, background=True):
             interval = float(os.environ.get("MDCG_BUCKET_INTERVAL_H", "20"))
         except ValueError:
             interval = DEFAULT_INTERVAL_H
-    age_h = (time.time() - last_build_ts(store)) / 3600.0
-    if last_build_ts(store) > 0 and age_h < interval:
-        return {"rebuilt": False, "reason": "fresh", "age_h": round(age_h, 2)}
+    # Single read of ts: the original read last_build_ts twice here, so a rebuild
+    # thread writing the meta between the two reads made age_h disagree with the
+    # value the staleness decision used.
+    last_ts = last_build_ts(store)
+    # When never rebuilt, last_ts == 0 and (now - 0) / 3600 yields the number of
+    # hours since the Unix epoch (measured: 1794589724 / 3600 = 498497.05 h, i.e.
+    # ~56.7 years). That reports "never rebuilt" as "rebuilt very long ago".
+    # Semantically this is "no history", so report None instead of a bogus number.
+    age_h = None if last_ts <= 0 else (time.time() - last_ts) / 3600.0
+    if last_ts > 0 and age_h < interval:
+        return {"rebuilt": False, "reason": "fresh", "age_h": _age_round(age_h)}
     if _RUNNING["on"]:
-        return {"rebuilt": False, "reason": "running", "age_h": round(age_h, 2)}
+        return {"rebuilt": False, "reason": "running", "age_h": _age_round(age_h)}
 
     def _job():
         _RUNNING["on"] = True
@@ -226,6 +279,6 @@ def maybe_auto_rebuild(store, interval_h=None, background=True):
     if background:
         import threading
         threading.Thread(target=_job, daemon=True).start()
-        return {"rebuilt": True, "reason": "stale", "age_h": round(age_h, 2), "async": True}
+        return {"rebuilt": True, "reason": "stale", "age_h": _age_round(age_h), "async": True}
     _job()
-    return {"rebuilt": True, "reason": "stale", "age_h": round(age_h, 2), "async": False}
+    return {"rebuilt": True, "reason": "stale", "age_h": _age_round(age_h), "async": False}

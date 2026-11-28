@@ -77,6 +77,7 @@ import { HookAuditRecorder, kindOf, type HookWriteRole } from './lib/hook_audit.
 // 运行期会话状态单点（B 治本批）：观测在 hooks 面，写归因注入在工具面
 // （src/tools.ts）——两处共用同一状态，见 lib/session_state.ts 头注。
 import { currentSession, noteSession, UNASSIGNED_SESSION } from './lib/session_state.js'
+import { isSession5, makeSession5 } from './lib/session5.js'
 
 /** 自动记忆开关。 */
 export interface MemoryHooksOptions {
@@ -436,7 +437,62 @@ const RECALL_MIN_CHARS = 24
 /** 整块上限（与调用点 slice 对齐）。 */
 const RECALL_MAX_CHARS = 1400
 /** 永久层不自动注入（按需用 mdcg_recall / stg 取）。 */
-const RECALL_SKIP_LAYERS = new Set(['anchor', 'self'])
+// issue #929：注入面曾被 `[structural] 审核裁决记录（rev_*）` 占满——审计留痕 created_at 恒最新，
+// 按时间倒序天然排最前，4 条预算全被它吃掉，一条知识都进不来（同时与 confirm 档形成喂饭循环）。
+// 故把「不入注入面」的层补齐：self/anchor 有独立身份块；structural（含 rev_* 审计与机制记录）
+// 与 rejected（否证记忆）都不该占据「最近记忆」预算。白名单更稳，但改动面大，先按层补齐并在
+// 注入处二次过滤（见 renderTimelineDecayed 的调用点），防止未来新层再次挤入。
+const RECALL_SKIP_LAYERS = new Set(['anchor', 'self', 'structural', 'rejected'])
+
+// issue #929（第二层）：只按层拦不够——审计件本身带 `audit_trace` / `audit` 标签（mdcos._write_review_record
+// 写入时打的判据单点）。将来审计件若落到别的层，按层黑名单仍会漏；故再按**标签**拦一次。
+// 判据来源：md_cg/mdcos.py `_write_review_record` 的 tags=["audit", "audit_trace", ...]。
+const RECALL_SKIP_TAGS = new Set(['audit_trace', 'audit'])
+
+// 生效条件：item 为 timeline 条目（含 layer/tags）时，判它是否不得进「最近记忆」块
+// 生效条件：s 为会话标识（形如 s5.<端>.<身份>.<工作区>.<时间>.<摘要>）时返回身份段小写；解析不出返回空串
+function sessionUnitOf(s: unknown): string {
+  const v = String(s || '')
+  if (!v.startsWith('s5.')) return ''
+  const parts = v.split('.')
+  return parts.length >= 6 ? String(parts[2] || '').toLowerCase() : ''
+}
+
+// 工作身份：这些会话在做事（维护/设计/审计/验证），看得见工作留痕是本分；
+// 其余会话（执行者/角色扮演/使用者/未登记）只看日常——这正是「工作与日常分开」。
+const WORK_UNITS = new Set(['maintainer', 'designer', 'auditor', 'verifier', 'recorder', 'reflector', 'output', 'sustain'])
+
+// 未登记身份的排查提示（使用者要求：给出定义与文档链接，否则别人无从排查）。
+// 定义：会话标识须为五元组 s5.<端>.<身份>.<工作区>.<创建时间>.<首条消息摘要>，第二段即身份。
+const IDENTITY_DOC = 'docs/architecture/会话身份与工作日常分离_v0.1.md'
+export const IDENTITY_MISSING_HINT =
+  '（本会话身份未登记：标识非五元组形态，已按「日常」处理。'
+  + '定义与排查见 ' + IDENTITY_DOC + '）'
+
+// 生效条件：unit 为空（未登记/解析失败）**且** MDCG_IDENTITY_HINT=1 时返回该提示，其余一律空串。
+// 缺省**静默**（issue #997）：普通桌面会话解析不出身份是正常降级，不是故障；每轮注入排查文案
+// 既占上下文，也会让模型误以为需要处理某个错误。要排查时开 MDCG_IDENTITY_HINT=1。
+export function identityHint(unit: string): string {
+  if (String(unit || '')) return ''
+  const on = String(process.env.MDCG_IDENTITY_HINT || '').trim().toLowerCase()
+  if (!(on === '1' || on === 'true' || on === 'on')) return ''
+  return IDENTITY_MISSING_HINT
+}
+
+// 生效条件：item 为 timeline 条目、unit 为当前会话身份；判它是否不得进「最近记忆」块
+function recallSkipItem(item: { layer?: unknown; tags?: unknown } | null | undefined, unit = ''): boolean {
+  const layer = String((item && item.layer) || '')
+  const work = WORK_UNITS.has(String(unit || ''))
+  // 永久层与否证层：任何身份都不进「最近记忆」（前者走独立身份块，后者是否证记忆）
+  if (layer === 'self' || layer === 'anchor' || layer === 'rejected') return true
+  // 结构层（含审核裁决留痕）：**工作身份可看**（那是自己的工作记录），日常身份拦
+  if (layer === 'structural') return !work
+  if (RECALL_SKIP_LAYERS.has(layer)) return true
+  const tags = Array.isArray((item as { tags?: unknown })?.tags) ? ((item as { tags: unknown[] }).tags as unknown[]) : []
+  // 审计留痕：按标签再拦一次（防止它落到别的层）
+  if (work) return false
+  return tags.some((t) => RECALL_SKIP_TAGS.has(String(t)))
+}
 
 /** 分级递减渲染：按距当前的次序逐档收窄，早期条目信息量更大。
  *
@@ -457,6 +513,45 @@ const RECALL_SKIP_LAYERS = new Set(['anchor', 'self'])
  * 超过 cap 的条目本轮丢弃；**不丢完**——若全被滤掉则保留第一条，避免整块消失导致
  * 宿主再追加一份「没有本块」的快照（#657 的代价）。
  */
+/** issue #739（2026-11-12）：注入块的逐轮去重/增量判定（纯函数，便于守卫）。
+ *
+ * 实测（五臂对照）：同一批记忆每轮原样重贴 => 第 2 轮起整段复述（LCS 36/54 字），
+ * 而「每轮换一批」不累积（25 字只重现一轮）。故处置是去重优先于降权。
+ *
+ * 三种返回：
+ *   full  -- 首轮或内容不可比较（不以上一轮为前缀）：原样注入；
+ *   delta -- 新一轮是上一轮的追加（窗口类常见）：只注入新增部分；
+ *   stub  -- 与上一轮逐字相同：注入一行占位（保留「有这块、但未变」的信号，
+ *            不再重贴正文，重贴正文正是诱发复述的原料）。
+ *
+ * 保守边界：delta 只在「前缀关系成立」时启用（内容被改写/删减一律回 full）。
+ */
+
+
+// issue #739：注入块的逐轮去重状态（按会话 + 块名记上一轮正文）。
+// 只在本进程内有效：插件重启后首轮必为 full（保守），不落盘。
+
+export function deltaBlock(
+  prev: string | undefined,
+  next: string,
+  label: string,
+): { text: string; mode: 'full' | 'delta' | 'stub' } {
+  if (!next) return { text: '', mode: 'full' }
+  // full 也要带标题：调用方直接用 deltaBlock().text 作为块正文（不再各自拼前缀）。
+  if (!prev) return { text: label + '\n' + next, mode: 'full' }
+  const unchanged = label + '（与上一轮相同，略：' + String(next.length) + ' 字未变）'
+  if (next === prev) return { text: unchanged, mode: 'stub' }
+  if (next.startsWith(prev)) {
+    const tail = next.slice(prev.length)
+    if (!tail.trim()) return { text: unchanged, mode: 'stub' }
+    return {
+      text: label + '（增量：上一轮之后的 ' + String(tail.length) + ' 字）\n' + tail,
+      mode: 'delta',
+    }
+  }
+  return { text: label + '\n' + next, mode: 'full' }
+}
+
 export function dedupeRepeatedItems(
   payload: unknown,
   seen: Map<string, number>,
@@ -481,7 +576,8 @@ export function dedupeRepeatedItems(
   }
   return { ...(payload as object), items: kept }
 }
-export function formatTimelineDecayed(payload: unknown, opts?: { includeIdentity?: boolean }): string {
+// 生效条件：opts.unit 为当前会话身份（五元组第二段）；缺省空串＝按日常处理（拦工作留痕）
+export function formatTimelineDecayed(payload: unknown, opts?: { includeIdentity?: boolean; unit?: string }): string {
   const items = (payload && typeof payload === 'object'
     && Array.isArray((payload as { items?: unknown }).items))
     ? (payload as { items: Array<Record<string, unknown>> }).items
@@ -492,8 +588,8 @@ export function formatTimelineDecayed(payload: unknown, opts?: { includeIdentity
     const layer = String(it['layer'] ?? '')
     // issue #635：includeIdentity=true 时，永久层**在本块仍不渲染**（它们走独立块），
     // 这里只放宽"跳过"以便调用方取到它们——真正的分流在 renderIdentityAnchors。
-    if (RECALL_SKIP_LAYERS.has(layer) && !opts?.includeIdentity) continue
-    if (RECALL_SKIP_LAYERS.has(layer)) continue
+    if (recallSkipItem(it, opts?.unit) && !opts?.includeIdentity) continue
+    if (recallSkipItem(it, opts?.unit)) continue
     const preview = String(it['preview'] ?? '').replace(/\s+/g, ' ').trim()
     if (!preview) continue
     const tier = Math.floor(rank / RECALL_DECAY_EVERY)
@@ -676,6 +772,54 @@ function sessionIdOf(raw: unknown): string {
   return typeof v === 'string' ? v.trim() : ''
 }
 
+// ---- 会话五元组接线（goal-caf158e5 第①步）----
+// 为什么需要：真实库里五元组标识 **0 条**（旧形态 82.7%），「用途」维度因此没有输入。
+// 设计：端侧在**首条用户消息**处按五元组算出标识，并记住「宿主标识 → 五元组」的映射，
+// 之后的写入与读取都用五元组；**已写入的旧标识不回填**（纪律）。
+// 开关：缺省关闭（MDCG_SESSION5=1 或 opts.session5=true 才启用）——避免在身份段取值定稿前改行为。
+const HOST_TO_S5 = new Map<string, string>()
+
+// 身份取值（选项 C：**配置里登记**，不由端侧推断、不猜）：
+//   MDCG_SESSION5_UNITS='前缀=身份;前缀=身份' —— 按宿主会话标识前缀匹配，先长后短；
+//   未匹配则回退 MDCG_UNIT；两者都无 ⇒ 'agent'（保守默认）。
+// 为什么这么设计：实测真实库五元组 0 条，而身份段语义必须由使用者决定（agent/维护者/设计者…）。
+let UNIT_MAP: Array<[string, string]> | null = null
+function unitFor(hostSid: string): string {
+  if (UNIT_MAP === null) {
+    UNIT_MAP = []
+    for (const part of String(process.env.MDCG_SESSION5_UNITS || '').split(';')) {
+      const i = part.indexOf('=')
+      if (i > 0) UNIT_MAP.push([part.slice(0, i).trim(), part.slice(i + 1).trim().toLowerCase()])
+    }
+    UNIT_MAP.sort((a, b) => b[0].length - a[0].length)
+  }
+  for (const [prefix, unit] of UNIT_MAP) if (prefix && hostSid.startsWith(prefix) && unit) return unit
+  return String(process.env.MDCG_UNIT || 'agent').trim().toLowerCase() || 'agent'
+}
+
+// 生效条件：给出宿主会话标识与首条用户消息，返回五元组标识；开关未启用或无法算出时返回空串（不猜）
+function s5For(hostSid: string, firstMessage: string): string {
+  if (!hostSid || isSession5(hostSid)) return hostSid || ''
+  const on = process.env.MDCG_SESSION5 === '1'
+  if (!on) return ''
+  const cached = HOST_TO_S5.get(hostSid)
+  if (cached) return cached
+  try {
+    const made = makeSession5(
+      'dsh',
+      unitFor(hostSid),
+      process.cwd(),
+      Math.floor(Date.now() / 1000),
+      firstMessage || hostSid,
+    )
+    HOST_TO_S5.set(hostSid, made)
+    return made
+  } catch {
+    return ''
+  }
+}
+
+
 // UNASSIGNED_SESSION（会话归属未知时的显式占位常量）单点已移至
 // lib/session_state.ts（B 治本批：本文件与工具面共用同一常量与同一会话状态）。
 
@@ -745,6 +889,61 @@ function isExcludedSession(sid: string, list: unknown): boolean {
   return false
 }
 
+/** 主库 content → preview 的截断长度（与 `md_cg/hottier.py` 的 PREVIEW_MAX 同值）。 */
+const READ_PREVIEW_MAX = 300
+
+/** issue #749 修复：`cg(op=read)` 的**返回契约**在两条路径上不同，归一成条目数组。
+ *
+ *  病象（0.10.4 实测）：自动注入块只含本会话 contextual 裸消息，跨会话 knowledge
+ *  层零浮现。同一 query 显式 `cg(op=read)` 能 rank 命中 ⇒ 检索没坏，是注入面读错字段。
+ *
+ *  契约真相（md_cg/mcp_server.py，两条路径**形状不同**）：
+ *   · 热层命中（`_try_hot_first`）→ `{ ok, query, k, count, items: [{ id, layer, preview, score, source }], source: 'hot', meta }`
+ *   · 主库检索（`op == "read"` 尾部）→ `{ meta, results: [{ node: { id, path, frontmatter, content, verification_state }, score, state, reason, usable? }] }`
+ *  PR #916 按**热层**形态取值（`kr.items ?? kr`），而热层在运行时从未被构建
+ *  （`hottier.ensure/build` 全包零调用点；构建脚本 `scripts/sync_hot_tier.py` 未进
+ *  `package.json` 的 files 白名单）⇒ 恒走主库分支 ⇒ 恒拿不到数组 ⇒ 整块静默为空。
+ *
+ *  故此处兼容三种形态，并把主库的 `node.content` 压成 `preview`（渲染循环只认
+ *  preview，主库形态没有该字段）：
+ *   · `{ items: [...] }`   热层
+ *   · `{ results: [...] }` 主库（解包 `r.node`；`layer` 在 `frontmatter.layer`）
+ *   · `[...]`              裸数组
+ *
+ *  只做**读取侧归一**：不改检索、不改写入、不改渲染循环的字段名。
+ *  `usable === false`（issue #722 条件闸判不可用）由调用方剔除，本函数只透出。 */
+function normalizeReadItems(payload: unknown): Array<Record<string, unknown>> {
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    !!v && typeof v === 'object' && !Array.isArray(v)
+  const asArray = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
+  let rows: unknown[] = []
+  if (isObj(payload)) {
+    rows = asArray(payload['items'])
+    if (!rows.length) rows = asArray(payload['results'])
+  } else {
+    rows = asArray(payload)
+  }
+  const out: Array<Record<string, unknown>> = []
+  for (const raw of rows) {
+    if (!isObj(raw)) continue
+    const node = isObj(raw['node']) ? raw['node'] : raw
+    const fm = isObj(node['frontmatter']) ? node['frontmatter'] : {}
+    const content = String(node['content'] ?? '')
+    const preview = String(node['preview'] ?? content).replace(/\s+/g, ' ').trim()
+    if (!preview) continue
+    out.push({
+      id: node['id'],
+      layer: node['layer'] ?? fm['layer'] ?? '',
+      // 预览口径对齐 hottier（`PREVIEW_MAX = 300`）：主库 content 最长 50 KiB，
+      // 不截断会让单条吃掉整块预算（本块另有 RECALL_MAX_CHARS 总闸）。
+      preview: preview.length > READ_PREVIEW_MAX ? preview.slice(0, READ_PREVIEW_MAX) : preview,
+      score: typeof raw['score'] === 'number' ? raw['score'] : node['score'],
+      usable: raw['usable'] ?? node['usable'],
+    })
+  }
+  return out
+}
+
 function isRelayedMessage(source: unknown): boolean {
   const s = source as { form?: unknown } | null | undefined
   return !!s && typeof s === 'object' && s.form === 'relay'
@@ -755,6 +954,15 @@ function isRelayedMessage(source: unknown): boolean {
  *
  *  mdcg 为 null（config.mdcg.enabled=false）时自动记忆整体停用：记忆真源是
  *  认知图，没有它就没有可写的去处——**不会退回 AEIS**（AEIS 已不存记忆）。 */
+/** 这条事件的「收到时刻」（秒）。判据（使用者 2026-11-25）：**发送不可见，收到才可见。**
+ *
+ *  宿主给每个事件写 `time`（毫秒），那就是我们能观测到的唯一时间事实。
+ *  取不到/非法 → null（**不猜现在**）：宁可没有这个戳，也不编一个。 */
+export function eventReceivedAt(event: unknown): number | null {
+  const t = (event as { time?: unknown } | null | undefined)?.time
+  return typeof t === 'number' && Number.isFinite(t) && t > 0 ? t / 1000 : null
+}
+
 export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: MemoryHooksOptions): () => void {
   if (!mdcg) {
     ctx.logger.warn('dsh-memory: 认知图未启用（config.mdcg.enabled=false），自动记忆已停用')
@@ -803,16 +1011,24 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
    *
    *  ⚠️ 子代理会话（H1 会话级）由调用点**更早**拦回（在取 sid 之前），不在此重判
    *  ——与自动记忆同口径：委派指令不进真人窗口。 */
-  const windowEntry = (event: SessionEvent): { role: 'user' | 'assistant'; text: string } | null => {
+  // issue #1005（2026-11-25 使用者裁定）：**时间戳一律按「收到」算**——
+  // 发送不可见，收到才可见。`event.time` 是宿主记录这条事件的毫秒时刻，
+  // 它就是「我们收到这条消息」的时间；写进 `meta.received_at`（秒）后，
+  // 服务端 `remember_event` 会原样保留（它对 meta 只做 setdefault）。
+  // 这个戳只用于排序与「我们何时知道的」；要断言「他什么时候说的」，看原话里
+  // 自己提到的时间（reldate 按 received_at 换算），原话没提就是没提。
+  const windowEntry = (event: SessionEvent):
+    { role: 'user' | 'assistant'; text: string; receivedAt: number | null } | null => {
+    const _at = eventReceivedAt(event)
     if (event.type === 'user/message') {
       if (isRelayedMessage(event.data.source)) return null
       if (event.data.source?.kind !== 'user') return null
       const text = extractText(event.data.content)
-      return text ? { role: 'user', text } : null
+      return text ? { role: 'user', text, receivedAt: _at } : null
     }
     if (event.type === 'assistant/message') {
       const text = extractText(event.data.message.content)
-      return text ? { role: 'assistant', text } : null
+      return text ? { role: 'assistant', text, receivedAt: _at } : null
     }
     return null
   }
@@ -853,6 +1069,31 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
    *  HMR 重载时新实例回落 '' 属更保守行为）。 */
   let observedSession = false
   let warnedEmptySid = false
+  // issue #739：注入块的逐轮去重状态（按会话 + 块名记上一轮正文）。
+  // **实例级**（不是模块级）：一个插件实例=一份状态，测试/多实例天然隔离；
+  // 进程重启后首轮必为 full（保守），不落盘。
+  const lastInjected = new Map<string, Map<string, string>>()
+  // issue #749（跨会话 knowledge 浮现）：把「最近一条真实用户消息」按会话记住，
+  // 供 assemble 侧做**查询式检索**（注入面此前只拉 timeline，knowledge 层永不浮现）。
+  // 只存文本、不落盘；会话数上限 64（防长跑进程无限增长）。
+  const lastUserText = new Map<string, string>()
+  const rememberUserText = (sid: string, text: string): void => {
+    if (!sid || !text) return
+    lastUserText.delete(sid)
+    lastUserText.set(sid, text)
+    while (lastUserText.size > 64) {
+      const k = lastUserText.keys().next().value
+      if (k === undefined) break
+      lastUserText.delete(k)
+    }
+  }
+  const prevInjected = (sid: string, block: string): string | undefined =>
+    lastInjected.get(sid)?.get(block)
+  const noteInjected = (sid: string, block: string, text: string): void => {
+    let m = lastInjected.get(sid)
+    if (!m) { m = new Map<string, string>(); lastInjected.set(sid, m) }
+    m.set(block, text)
+  }
 
   /** 记忆沉淀（fire-and-forget）。认知图未就绪则跳过并告警（不退回 AEIS）。
    *  `role`=null 表示**读预热**（user-recall）——审计只统计写入路径，
@@ -983,6 +1224,28 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
           const timelinePayload = await graph.timeline(
             recallLimit,
             sid ? { session: sid } : {})
+          // issue #749：**跨会话 knowledge 浮现**。
+          // 病象：注入面只拉 timeline（按本会话过滤）⇒ knowledge 层永不自动浮现，跨会话等于「完全记不住」。
+          // 实测 0.9.22：注入块 4/4 条 contextual、64 个 knowledge 零浮现；同一 query 显式 read 能 rank 命中
+          // ⇒ 是**注入面未接线**，不是检索失效。
+          // 取向：拿最近一条用户消息做一次查询式检索，且**不带 session 过滤**——不走会话过滤才可能跨会话；
+          // private/secret 属会话绑定档，服务端 _readable 会挡住，故不带 session 等于「只取共享档 public/internal」。
+          let knowItems: Array<Record<string, unknown>> = []
+          try {
+            const q749 = sid ? lastUserText.get(sid) : undefined
+            if (q749) {
+              const kr = await graph.read(q749.slice(0, 200), { k: recallLimit })
+              // issue #749 修复：主库形态是 `{meta, results:[{node}]}`、热层是 `{items}`，
+              // 旧实现只认后者（而热层运行时从未构建）⇒ 本块恒空。归一后两条路径都能浮现。
+              knowItems = normalizeReadItems(kr)
+                // 只取非 contextual 层：contextual 由 timeline 块负责，避免同一批裸消息被两条通路各贴一遍。
+                .filter((it) => String((it || {})['layer'] ?? '') !== 'contextual')
+                // 条件闸判不可用（issue #722）的不进注入面
+                .filter((it) => it['usable'] !== false)
+            }
+          } catch (err) {
+            ctx.logger.info(`dsh-memory: 跨会话知识检索未生效（已跳过）: ${redactForLog(err)}`)
+          }
           // issue #715（2026-10-30 外部报告，逐行复现）：**身份块必须单独取数**。
           //
           // 病灶：此前身份块复用上面这份**带会话过滤**的 payload（还把 limit 加 3 试图
@@ -1004,7 +1267,29 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
           const seenKey = sid || '__no_sid__'
           let seenMap = injectSeen.get(seenKey)
           if (!seenMap) { seenMap = new Map<string, number>(); injectSeen.set(seenKey, seenMap) }
-          const text = formatTimelineDecayed(dedupeRepeatedItems(timelinePayload, seenMap, 2))
+          // issue #749：把查询式检索到的 knowledge 条目并入「最近记忆」块（在时间线之前），
+          // 让跨会话知识能自动浮现；条目带 [layer] 前缀（与时间线渲染同格式），并按 id 去重。
+          let knowText = ''
+          if (knowItems.length) {
+            const seenIds = new Set<string>()
+            const lines749: string[] = []
+            for (const it of knowItems) {
+              const id749 = String((it || {})['id'] ?? '')
+              if (!id749 || seenIds.has(id749)) continue
+              seenIds.add(id749)
+              const layer749 = String((it || {})['layer'] ?? '')
+              const prev749 = String((it || {})['preview'] ?? '').replace(/\s+/g, ' ').trim()
+              if (!prev749) continue
+              lines749.push(`- [${layer749 || 'knowledge'}] ${prev749}`)
+              if (lines749.length >= recallLimit) break
+            }
+            if (lines749.length) knowText = lines749.join('\n')
+          }
+          const timelineText = formatTimelineDecayed(dedupeRepeatedItems(timelinePayload, seenMap, 2),
+            { unit: sessionUnitOf(sid) })
+          // issue #749：knowledge 条目在前（跨会话知识），时间线在后（本会话工作记忆）
+          const text = [knowText, timelineText].filter(Boolean).join('\n')
+            + (timelineText && !timelineText.includes('身份未登记') ? '\n' + identityHint(sessionUnitOf(sid)) : '')
           if (text) {
             // 注入边界转义（issue #16）：宿主 system-prompt 对 context 文本做严格
             // `{{variable}}` 插值，裸 `{{` 会 throw → 该轮请求整体失败。记忆原文
@@ -1029,11 +1314,14 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
             // （一定被替换成占位），而不是「不注入」；`if (recallBody)` 只是兜底，
             // 覆盖渲染文本本身即纯凭据（无前缀）的形态。
             const recallBody = desensitize(truncateSafe(text, RECALL_MAX_CHARS))   // issue #762
-            if (recallBody) {
+            // issue #739：同一批记忆每轮原样重贴会诱发整段复述 => 块级去重/增量。
+            const _rb = deltaBlock(prevInjected(sid, 'auto-recall'), recallBody || '', '【灵枢最近记忆】')
+            if (_rb.mode !== 'stub') noteInjected(sid, 'auto-recall', recallBody || '')
+            const recallOut = _rb.text
+            if (recallOut) {
               assembly.contexts.push({
                 name: 'lingshu:auto-recall',
-                text: escapePromptBraces(renderUntrustedMemoryBlock(
-                  `【灵枢最近记忆】\n${recallBody}`)),
+                text: escapePromptBraces(renderUntrustedMemoryBlock(recallOut)),
               })
             }
           }
@@ -1042,10 +1330,13 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
               // issue #715：用**独立取数**的 payload（不带会话过滤），不再复用已滤会话的那份。
               const idText = renderIdentityAnchors(identityPayload)
               if (idText) {
+                // issue #739：身份锚点天然每轮相同（实测属「稳定核心+每轮重贴」形态）
+                // => 逐轮相同就只贴占位，保留「有这块」的信号，去掉复述原料。
+                const _ib = deltaBlock(prevInjected(sid, 'identity'), idText, '【灵枢身份锚点】（self/anchor 层，独立预算）')
+                if (_ib.mode !== 'stub') noteInjected(sid, 'identity', idText)
                 assembly.contexts.push({
                   name: 'lingshu:identity-anchor',
-                  text: escapePromptBraces(renderUntrustedMemoryBlock(
-                    '【灵枢身份锚点】（self/anchor 层，独立预算）\n' + idText)),
+                  text: escapePromptBraces(renderUntrustedMemoryBlock(_ib.text)),
                 })
               } else {
                 // issue #715（静默失效）：此前「开关开了但块从不出现」与「库里确实没有
@@ -1096,11 +1387,15 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                   // 诚实边界见上方 auto-recall 块）——渲染文本自带 `[role] ` 前缀，
                   // 故「整条皆凭据」时该块仍会注入，但凭据原文一定被替换成占位。
                   const winSafe = desensitize(winText)
-                  if (winSafe) {
+                  // issue #739：窗口每轮都是「最近 N 轮」，轮间大量重叠 => 只贴增量。
+                  // 前缀关系成立时只注入新增部分；不成立（被改写/截断）回 full；
+                  // 逐字相同则贴一行占位，不再重贴正文。
+                  const _wb = deltaBlock(prevInjected(sid, 'window'), winSafe || '', '【本会话近期对话】')
+                  if (_wb.mode !== 'stub') noteInjected(sid, 'window', winSafe || '')
+                  if (_wb.text) {
                     assembly.contexts.push({
                       name: 'lingshu:session-window',
-                      text: escapePromptBraces(renderUntrustedMemoryBlock(
-                        `【本会话近期对话】\n${winSafe}`)),
+                      text: escapePromptBraces(renderUntrustedMemoryBlock(_wb.text)),
                     })
                   }
                 }
@@ -1138,7 +1433,8 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
     // 会话归属（P45）：记忆写入必须带会话身份，用来区分不同会话的记忆。
     // 空串 = 宿主未给出会话标识 → **显式标注 unassigned**（H2③：不落内核的进程级
     // 随机 sess_*，也不编造宿主会话 id——见 lib/session_state.ts 的常量注释）。
-    const sid = sessionIdOf(session)
+    const hostSid = sessionIdOf(session)
+    const sid = hostSid ? (s5For(hostSid, '') || hostSid) : ''
     // 观测即记录（B 治本批）：注入单点在 lib/session_state.ts——工具面
     // （src/tools.ts 的写归因转发）读同一个状态；位置不动（H1 子代理闸之后）。
     if (sid) {
@@ -1221,10 +1517,16 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
       if (!text) return
       const safe = sanitize(text)  // 脱敏：纯凭据消息 → null → 跳过写入
       if (safe === null) { audit.skipped('sanitized', 'user'); return }
+      // issue #749：留一份最近用户文本，供 assemble 侧做查询式检索
+      rememberUserText(String(sid || ''), safe)
+      // issue #1005（2026-11-25）：知识面节点也带「收到时刻」——与短期窗口同口径。
+      // 这个戳只说明「我们何时知道的」；要断言「他何时说的」，看原话里提到的时间。
+      const _atUser = eventReceivedAt(event)
       memorize('user', 'user', (g) => g.remember(safe, {
         condition_space: condSpace('user'),
         role: 'user', tags: ['dsh', 'user'], importance: opts.importance,
         ...sessionTag, ...sessionPrivacy, ...dedupeWrite,
+        ...(_atUser !== null ? { received_at: _atUser } : {}),
       }))
       // T4：用用户消息做一次语义召回——md_cg 的读取会记 access log（复用观测，
       // 供 importance / scrub 陈旧度使用），同时预热检索路径。
@@ -1244,10 +1546,12 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
       if (!text) return
       const safe = sanitize(text)
       if (safe === null) { audit.skipped('sanitized', 'assistant'); return }
+      const _atAsst = eventReceivedAt(event)
       memorize('assistant', 'assistant', (g) => g.remember(safe, {
         condition_space: condSpace('assistant'),
         role: 'assistant', tags: ['dsh', 'assistant'], importance: opts.importance * 0.8,
         ...sessionTag, ...sessionPrivacy, ...dedupeWrite,
+        ...(_atAsst !== null ? { received_at: _atAsst } : {}),
       }))
     } else if (event.type === 'tool/result' && opts.toolResult && !excludedSession) {
       if (event.data.error) return
@@ -1274,7 +1578,12 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
       const entry = windowEntry(event)
       if (entry) {
         const safe = sanitize(entry.text)
-        if (safe !== null) noteRecent(entry.role, safe, { ...sessionTag })
+        if (safe !== null) {
+          // 收到时间随 meta 下发（服务端 setdefault 不覆盖调用方键）
+          const _meta: Record<string, unknown> = { ...sessionTag }
+          if (entry.receivedAt !== null) _meta.received_at = entry.receivedAt
+          noteRecent(entry.role, safe, _meta)
+        }
       }
     }
   })

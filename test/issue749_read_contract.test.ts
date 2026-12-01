@@ -9,7 +9,7 @@
  *   `const rawItems = (kr as {items?: unknown})?.items ?? kr`
  * 即按**热层形态** `{ items: [...] }` 取值。但 `op=read` 有两条返回路径：
  *
- *   · 热层命中 `_try_hot_first`（`md_cg/mcp_server.py:2696`）
+ *   · 热层命中 `_try_hot_first`（`md_cg/mcp_server.py:3661`）
  *       `{ ok, query, k, count, items: [{ id, layer, preview, score, source }], source: 'hot', meta }`
  *   · 主库检索（`md_cg/mcp_server.py:3339`）
  *       `{ meta, results: [{ node: { id, path, frontmatter, content, verification_state },
@@ -138,8 +138,9 @@ test('R4 主库形态的 content 被压成 preview（渲染循环只认 preview 
   // 主库没有 preview 字段，若不从 content 派生则渲染循环的 `if (!prev749) continue` 会整条丢弃
   assert.ok(body.includes('# 功能名：nginx root 指错目录'),
     'content 必须能派生 preview（否则渲染循环丢弃该条）：' + body)
-  assert.ok(!body.includes('\n\n'),
-    'preview 应压缩空白成单行：' + body)
+  const preview = body.split('\n').find(line => line.includes('# 功能名：nginx root'))
+  assert.ok(preview?.includes('导致首页 404 # 生效条件：改过 nginx.conf 的 root 指令'),
+    '同一条 preview 内的两段正文应压缩成单行：' + body)
 })
 
 test('R5 空返回体不炸（fail-soft）', async () => {

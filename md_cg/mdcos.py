@@ -26,6 +26,7 @@ import os
 import re
 import threading
 import time
+from functools import lru_cache
 import uuid
 
 #: issue #1011-2：`scoped_scope(session=...)` 的「未指定」哨兵——用它区分「不改会话」
@@ -48,6 +49,7 @@ class _ScopeCtx:
         self._prev_s_set = getattr(tls, "session_set", False)
         if self._principal is not None:
             tls.principal = self._principal
+            chain.invalidate_cache(self._owner)
         if self._session is not _SCOPE_UNSET:
             tls.session = self._session
             tls.session_set = True
@@ -63,6 +65,7 @@ class _ScopeCtx:
                     pass
             else:
                 tls.principal = self._prev_p
+            chain.invalidate_cache(self._owner)
         if self._session is not _SCOPE_UNSET:
             if self._prev_s_set:
                 tls.session = self._prev_s
@@ -1420,13 +1423,14 @@ class MdCGOS(MdCG):
                                 continue
                         kw[_ik] = _ov
             nid = super().add(node_id, content, layer=layer, **kw)
-            e = self.index["nodes"].get(nid)
-            if e is not None and role is not None:
-                e["role"] = role
-            if e is not None and _sess:
-                e["session"] = _sess
-            if e is not None and (role is not None or _sess):
-                self._dirty[nid] = e
+            with self._dirty_lock:
+                e = self.index["nodes"].get(nid)
+                if e is not None and role is not None:
+                    e["role"] = role
+                if e is not None and _sess:
+                    e["session"] = _sess
+                if e is not None and (role is not None or _sess):
+                    self._dirty[nid] = e
             # 审计与写面同 sens（写归因三态，2026-10-07）：本节点 frontmatter.session
             # 由 `_attribution(kw, sens)` 落定，审计记录须经**同一 sens** 过三态单点，
             # 否则未声明档审计记进程随机、节点记 unattributed（字面分叉）。
@@ -2627,6 +2631,7 @@ class MdCGOS(MdCG):
         # 资格、paths/fusion/judge_ranking/goal_text 等改变排序——不入键会让
         # 默认查询命中工作角色口径的缓存（资格泄漏），方向与时间算子同属
         # 「静默错答」。清单真源 = hotcache._KEYED_EXTRA。
+        from . import bm25 as _bm25_access
         _cache_extra = {
             "include_work": bool(include_work), "roles": roles,
             "paths": tuple(paths or ()), "path_weights": path_weights,
@@ -2635,11 +2640,17 @@ class MdCGOS(MdCG):
             "fusion": (fusion if fusion not in ("union", "auto") else
                        (fusion, union_q, union_max_candidates)),
             "judge": bool(judge), "judge_ranking": bool(judge_ranking),
+            "strict_conditions": bool(strict_conditions),
             "goal_text": goal_text, "context": context,
             "early_stop_threshold": early_stop_threshold,
             # 进程级开关也改口径（v14 只补了参数面）：MDCG_SEMANTIC /
             # MDCG_EN_ATOMS / MDCG_UNIFY_QUERY 等不入键即跨口径命中（2026-09-24 修复）。
             "env_switch": _hc.env_switch_key(),
+            # 身份与密钥态（principal + DEK + can_admin + expiry）所有检索路一律入键
+            # （不限于 bm25 路）：防止非-bm25 默认/中文路径跨身份命中 HotCache，
+            # 杜绝 Admin→Guest 经 meta.provenance 泄漏密级节点/边条件明文，及 Guest→Admin
+            # 缓存投毒压制 secret/private 结果。
+            "bm25_access": _bm25_access.access_key(self),
             # #153：**索引代际进键**——写路径推进代际 ⇒ 旧代缓存命中自然失配
             # （无需全清；命中率只在代际变化时受影响，其余查询照常命中）。
             "index_gen": self._index_generation(),
@@ -2647,9 +2658,6 @@ class MdCGOS(MdCG):
         if _ta_q is not None:
             _cache_extra["time_anchor"] = (_ta_q[0][0].isoformat(),
                                            _ta_q[0][1].isoformat(), _ta_q[1])
-        if "bm25" in paths:
-            from . import bm25
-            _cache_extra["bm25_access"] = bm25.access_key(self)
         # 不可稳定进键的参数（自定义可调用 query_expand）：非默认即**绕行**
         # 缓存（读+写双侧闭合）——fail-closed，宁可不用缓存也不串味。
         _bypass = query_expand is not None
@@ -3217,6 +3225,25 @@ class MdCGOS(MdCG):
         return _agg(pack, query, min_members=min_members, max_groups=max_groups)
 
     @staticmethod
+    def _entry_timestamp(fm):
+        """解析条目时间戳（received_at → created_at → valid_from），兼容 epoch 数值与 ISO 字符串。"""
+        if not isinstance(fm, dict):
+            return None
+        for key in ("received_at", "created_at", "valid_from"):
+            val = fm.get(key)
+            if val is None or val == "":
+                continue
+            try:
+                num = float(val)
+                if math.isfinite(num):
+                    return num
+            except (TypeError, ValueError):
+                parsed = trust.parse_time(val)
+                if parsed is not None and math.isfinite(parsed):
+                    return parsed
+        return None
+
+    @staticmethod
     def card_of(node, content=None):
         """把一条记忆压成**标题卡**（issue #1005 补充①）。
 
@@ -3237,10 +3264,19 @@ class MdCGOS(MdCG):
         if isinstance(tags, str):
             tags = [tags]
         date = ""
-        for key in ("created_at_date", "valid_from", "created_at", "t"):
-            if fm.get(key):
-                date = str(fm[key])[:10]
-                break
+        if fm.get("created_at_date"):
+            date = str(fm["created_at_date"])[:10]
+        else:
+            _ts = MdCGOS._entry_timestamp(fm)
+            if _ts is None and fm.get("t") not in (None, ""):
+                _ts = MdCGOS._entry_timestamp({"received_at": fm.get("t")})
+            if _ts is not None:
+                try:
+                    date = time.strftime("%Y-%m-%d", time.localtime(_ts))
+                except (TypeError, ValueError, OSError, OverflowError):
+                    date = ""
+            elif fm.get("t"):
+                date = str(fm["t"])[:10]
         parts = ["【卡】" + (title or "(无标题)")]
         if tags:
             parts.append("标签: " + ", ".join(str(x) for x in list(tags)[:6]))
@@ -3259,7 +3295,8 @@ class MdCGOS(MdCG):
                validity=None, max_item_tokens: int = DEFAULT_MAX_ITEM_TOKENS,
                start_time=None, end_time=None, start_operator=None,
                end_operator=None, time_axis=None, view=None,
-               excerpt_strategy: str = "prefix", now=None, card_mode: bool = False):
+               excerpt_strategy: str = "prefix", now=None, card_mode: bool = False,
+               person_assist=None):
         """按 token 预算装包：装到预算花完为止。
 
         装包策略（2026-09-14 调整）：
@@ -3290,6 +3327,7 @@ class MdCGOS(MdCG):
         """
         if excerpt_strategy not in ("prefix", "query"):
             raise ValueError("excerpt_strategy must be prefix or query")
+        _strict_person_route = False
         if use_rrf:
             kw = dict(k=k, layer=layer, context=context, roles=roles,
                       include_work=include_work, judge=judge, session=session,
@@ -3319,27 +3357,223 @@ class MdCGOS(MdCG):
             # recall 的候选集里却 0 条（paths.lexical=1）」——断点在**候选生成**，不在过滤。
             # 故按**实体标签直取**资料卡并入候选：确定性、与词法切词无关，卡不再依赖 lexical 命中。
             try:
-                _extra = self._profile_candidates(query)
-                # 【外测 2026-11-12】34/39 个值「原轮次没进 pack」；而资料卡每条事实带「来源 <id>」
-                # ⇒ 把**被注入卡的源轮次**一并拉进候选：卡给属性、源轮次给原句。
-                _extra += self._profile_source_nodes(_extra, limit=4)
-                # 【外测 2026-11-12 实验】自述轮次通例召回：值覆盖 12.8%→35.9%、题级全命中 1/19→6/19。
-                # 零模型、与题目无关；读时只 load 小索引（写时登记），不扫全库。
-                _extra += self._selfstmt_nodes(limit=6)
-                if _extra:
-                    _seen = {r[0].get("id") for r in results if r and r[0]}
-                    for _n, _sc, _q, _p in _extra:
-                        # issue #1005（2026-11-24 二次修正）：**槽位卡不参与候选竞争**。
-                        # 测评端带卡复测：卡进候选池会挤掉原话轮次，救回 3 题、赔掉 17 题
-                        # （P17-CASE-025 四道全灭）。故槽位卡单独收集，装包后按独立配额追加。
-                        if str(_p or "") == "profile_slot":
-                            _slot_cards.append((_n, _sc, _q, _p))
-                            continue
-                        if _n.get("id") not in _seen:
-                            results.append((_n, _sc, _q, _p))
-                    if isinstance(meta, dict):
-                        meta["profile_injected"] = len(results) - len(_seen)
-                        meta["profile_slot_cards"] = len(_slot_cards)
+                _elig_now = now if now is not None else time.time()
+                _en_t, _ax_t, _why_t = trust.check_time_args(
+                    start_time, end_time, start_operator, end_operator, time_axis)
+                _qs_t = trust.parse_time(start_time) if _en_t else None
+                _qe_t = trust.parse_time(end_time) if _en_t else None
+                _has_readable = hasattr(self, "_readable")
+
+                def _recall_eligible(_node):
+                    if not isinstance(_node, dict):
+                        return False
+                    _nid = _node.get("id")
+                    _rec = (self.index.get("nodes") or {}).get(_nid)
+                    _fm = _node.get("frontmatter") or {}
+                    _eff = dict(_rec) if isinstance(_rec, dict) else {}
+                    for _fk, _fv in _fm.items():
+                        if _fv is not None:
+                            _eff[_fk] = _fv
+                    if _eff.get("layer") in NEG_ROUTE_LAYERS:
+                        return False
+                    if lifecycle.is_retired(_eff) or (
+                            isinstance(_rec, dict) and lifecycle.is_retired(_rec)):
+                        return False
+                    if _eff.get("branch_id") not in (None, branch):
+                        return False
+                    if layer and _eff.get("layer") != layer:
+                        return False
+                    if _has_readable:
+                        if not self._readable(_eff, session=session):
+                            return False
+                    elif session and session != "*" and _eff.get("session") != session:
+                        return False
+                    if validity and trust.is_expired(_eff, now=_elig_now):
+                        return False
+                    _r = _eff.get("role")
+                    if roles is not None:
+                        if _r not in roles:
+                            return False
+                    elif view is not None:
+                        if not roleviews.matches(_eff, view):
+                            return False
+                    elif not include_work and _r in WORK_ROLES:
+                        return False
+                    if _en_t:
+                        _m, _miss = trust.window_matches_node(
+                            _eff, _ax_t, _qs_t, _qe_t,
+                            start_operator, end_operator)
+                        if _miss:
+                            if _ax_t == "observed":
+                                return False
+                        elif not _m:
+                            return False
+                    return True
+
+                _base_results = list(results)
+                _person_navigation_ids = []
+                _person_evidence_ids = []
+                _person_hot_ids = []
+                _classification = None
+                _person_mode = False
+                try:
+                    _person_flag = person_assist if person_assist is not None else os.environ.get(
+                        "MDCG_PERSON_PROFILE_ASSIST", "0")
+                    _person_mode = str(_person_flag).strip().lower() in ("1", "true", "yes", "on")
+                except Exception:
+                    _person_mode = False
+                if _person_mode:
+                    try:
+                        from .person_route import classify_query
+                        _visible = self._profile_visible_ids(
+                            session=session, branch=branch, layer=layer, roles=roles, view=view,
+                            validity=validity, start_time=start_time, end_time=end_time,
+                            start_operator=start_operator, end_operator=end_operator,
+                            time_axis=time_axis, include_work=include_work, now=now,
+                            eligible_fn=_recall_eligible)
+                        _catalog = self._profile_catalog(visible_ids=_visible)
+                        _classification = classify_query(
+                            query, profile_names=_catalog.get("profile", {}),
+                            role_names=_catalog.get("role", {}),
+                            place_names=_catalog.get("place", {}),
+                            self_role_names=_catalog.get("self_role", {}))
+                        if _classification.get("route") == "profile_assist":
+                            _allowed = set(_classification.get("profile_ids") or ())
+                            _allowed.update(_classification.get("place_ids") or ())
+                            _nav = self._profile_candidates(
+                                query, classification=_classification, session=session,
+                                branch=branch, layer=layer, roles=roles, view=view,
+                                validity=validity, start_time=start_time, end_time=end_time,
+                                start_operator=start_operator, end_operator=end_operator,
+                                time_axis=time_axis, allowed_profile_ids=_allowed,
+                                scope_visible_ids=_visible)
+                            _nav = [it for it in _nav if _recall_eligible(it[0])]
+                            _person_navigation_ids = [str(n.get("id")) for n, *_ in _nav
+                                if str(n.get("id") or "").startswith("profile-")]
+                            _sources = self._profile_source_nodes(
+                                _nav, limit=8, visible_ids=_visible, query=query,
+                                classification=_classification)
+                            _sources = [it for it in _sources if _recall_eligible(it[0])]
+                            from . import coverage as _person_coverage
+                            _sources = [it for it in _sources if not _person_coverage.is_derived({
+                                "id": str(it[0].get("id") or ""),
+                                "frontmatter": it[0].get("frontmatter") or {},
+                                "metadata": it[0].get("metadata") or {}})]
+                            _hot_extra = []
+                            try:
+                                from . import hottier as _hottier
+                                _hot = _hottier.load(getattr(self, "root", ""))
+                                if _hot:
+                                    _hot_out = _hottier.search(
+                                        self, query, k=min(12, max(1, int(k))), hot=_hot,
+                                        visible_fn=lambda _nid, _rec: str(_nid) in _visible)
+                                    _identity_anchors = tuple(str(x).casefold() for x in
+                                        (_classification.get("identity_hits") or
+                                         _classification.get("person_hits") or ()))
+                                    for _hi in (_hot_out.get("items") or ()):
+                                        _hid = str(_hi.get("id") or "")
+                                        if not _hid or _hid.startswith("profile-") or _hid not in _visible:
+                                            continue
+                                        _hn = self.get(_hid)
+                                        if not _hn or not _recall_eligible(_hn):
+                                            continue
+                                        if _person_coverage.is_derived({
+                                                "id": _hid,
+                                                "frontmatter": _hn.get("frontmatter") or {},
+                                                "metadata": _hn.get("metadata") or {}}):
+                                            continue
+                                        _body = str(_hn.get("content") or "").casefold()
+                                        if not any(term and term in _body
+                                                   for term in _identity_anchors):
+                                            continue
+                                        _hs = float(_hi.get("hot_score") or 0.0)
+                                        _hot_extra.append((_hn, min(0.05, 0.01 + _hs * 0.001),
+                                            {"path": "person_hot", "hot_score": _hs},
+                                            [{"path": "person_hot", "hot_score": _hs}]))
+                                        _person_hot_ids.append(_hid)
+                            except Exception:
+                                _hot_extra = []
+                                _person_hot_ids = []
+                            _person_evidence_ids = [str(n.get("id")) for n, *_ in _sources]
+                            _person_evidence_ids.extend(_person_hot_ids)
+                            _seen = {r[0].get("id") for r in results if r and r[0]}
+                            for _n, _sc, _q, _prov in list(_nav) + _hot_extra + list(_sources):
+                                _nid = str(_n.get("id") or "")
+                                if _nid.startswith("profile-"):
+                                    continue
+                                if _nid not in _seen and _recall_eligible(_n):
+                                    results.append((_n, _sc, _q, _prov))
+                                    _seen.add(_nid)
+                            _strict_results = []
+                            for _r in results:
+                                _rn = _r[0] if _r and _r[0] else {}
+                                _rid = str(_rn.get("id") or "")
+                                if _rid.startswith("profile-") or _person_coverage.is_derived({
+                                        "id": _rid,
+                                        "frontmatter": _rn.get("frontmatter") or {},
+                                        "metadata": _rn.get("metadata") or {}}):
+                                    continue
+                                if _recall_eligible(_rn):
+                                    _strict_results.append(_r)
+                            results = _strict_results
+                            _strict_person_route = True
+                    except Exception:
+                        _strict_person_route = False
+                        results = _base_results
+                        _person_navigation_ids = []
+                        _person_evidence_ids = []
+                        _person_hot_ids = []
+                        if isinstance(meta, dict):
+                            meta["person_route_fallback"] = True
+                if isinstance(meta, dict) and _person_mode:
+                    if _classification is not None:
+                        meta["person_route"] = _classification
+                    meta["person_hot_ids"] = sorted(set(_person_hot_ids))
+                    meta["profile_navigation_ids"] = sorted(set(_person_navigation_ids))
+                    meta["profile_evidence_ids"] = sorted(set(_person_evidence_ids))
+                    if _strict_person_route and _person_evidence_ids:
+                        _original = []
+                        for _eid in _person_evidence_ids:
+                            _enode = self.get(str(_eid))
+                            _original.append(bool(_enode) and _recall_eligible(_enode) and
+                                not _person_coverage.is_derived({
+                                    "id": str(_eid),
+                                    "frontmatter": (_enode or {}).get("frontmatter") or {},
+                                    "metadata": (_enode or {}).get("metadata") or {}}))
+                        meta["profile_evidence_is_original"] = all(_original)
+                if not _strict_person_route:
+                    _prof_cands = [it for it in self._profile_candidates(query)
+                                   if _recall_eligible(it[0])]
+                    # 【外测 2026-11-12】34/39 个值「原轮次没进 pack」；而资料卡每条事实带「来源 <id>」
+                    # ⇒ 把**被注入卡的源轮次**一并拉进候选：卡给属性、源轮次给原句。
+                    _extra = list(_prof_cands)
+                    _extra += [it for it in self._profile_source_nodes(_prof_cands, limit=4)
+                               if _recall_eligible(it[0])]
+                    # 【外测 2026-11-12 实验】自述轮次通例召回：值覆盖 12.8%→35.9%、题级全命中 1/19→6/19。
+                    # 零模型、与题目无关；读时只 load 小索引（写时登记），不扫全库。
+                    _extra += [it for it in self._selfstmt_nodes(limit=6)
+                               if _recall_eligible(it[0])]
+                    if _extra:
+                        _seen = {r[0].get("id") for r in results if r and r[0]}
+                        _slot_seen = set()
+                        _injected = 0
+                        for _n, _sc, _q, _p in _extra:
+                            _nid = _n.get("id")
+                            # issue #1005（2026-11-24 二次修正）：**槽位卡不参与候选竞争**。
+                            # 测评端带卡复测：卡进候选池会挤掉原话轮次，救回 3 题、赔掉 17 题
+                            # （P17-CASE-025 四道全灭）。故槽位卡单独收集，装包后按独立配额追加。
+                            if str(_p or "") == "profile_slot":
+                                if _nid not in _slot_seen:
+                                    _slot_seen.add(_nid)
+                                    _slot_cards.append((_n, _sc, _q, _p))
+                                continue
+                            if _nid not in _seen:
+                                _seen.add(_nid)
+                                results.append((_n, _sc, _q, _p))
+                                _injected += 1
+                        if isinstance(meta, dict):
+                            meta["profile_injected"] = _injected
+                            meta["profile_slot_cards"] = len(_slot_cards)
             except Exception:            # noqa: BLE001 —— 注入面不拖崩召回
                 pass
             items = [(r[0], r[1], r[2], r[3]) for r in results]
@@ -3456,7 +3690,7 @@ class MdCGOS(MdCG):
         _bucket_scope_n = 0
         try:
             if (os.environ.get("MDCG_BUCKET_SCOPE", "1") != "0"
-                    and pack is not None):
+                    and pack is not None and not _strict_person_route):
                 from . import bucketscope as _bs      # noqa: PLC0415
                 # 【#843】validity 必须透传：桶补召回在候选检索**之后**追加，
                 # 不传就会把调用方显式排除的过期记忆重新装回 pack（issue #843 复现）。
@@ -3526,56 +3760,11 @@ class MdCGOS(MdCG):
                 det_reranked = True
         except Exception:                # noqa: BLE001 —— 重排失败回退原序，绝不拖崩装包
             det_reranked = False
-        # ===== 读取策略改造 · A 项：跨轮状态聚合（Ornn8 测评建议①，+2~4 点最大头）=====
-        # 病灶（report 原文）：「答案状态散在轮9 和轮20 两条里，检索给了直接相关的一条，
-        # 拼不出完整状态」——这是**记忆组织**问题：search 只按单轮相关性给材料。
-        # 本段不改排序、不改打分，只在**装包之后**追加一个聚合视图：同一话题的命中条目
-        # 按时间排在一起，附「该话题的状态时间线」，让调用方能拼出完整状态。
-        # 关闭：MDCG_TOPIC_AGG=0。
-        aggregates = []
-        try:
-            if int(os.environ.get("MDCG_TOPIC_AGG", "1")) > 0 and len(pack) >= 2:
-                aggregates = self._topic_aggregates(pack, query)
-        except Exception:            # noqa: BLE001 —— 聚合面不拖崩装包
-            aggregates = []
         if isinstance(meta, dict):
             meta["det_reranked"] = det_reranked
             if det_reranked:
                 meta["det_clock_source"] = _clock_source
                 meta["det_mode"] = _mode
-        # 【2026-11-11 外测】状态序列必须作为**一等公民**进材料：
-        # 实测（Ornn8 B 类 19 题）——模型面对 20–30 条按检索分排的片段，
-        # **没有确定性的时序依据**去选「最早那次」：同一题两次跑给出不同锚点，
-        # 提示词让它「按日期排序再取最早」，它排的是自己回忆的顺序而不是材料里的日期序。
-        # 这里按 created_at 升序给出 (date, id, head) 三列——模型读表即得时序，不必归纳。
-        # 注意：这是**节点级**时间线（不含实体/槽位抽取），是「状态追踪」的便宜中间态。
-        # 【2026-11-12 外测】pack 条目自带**格式化日期**：`frontmatter.created_at` 是 epoch 浮点，
-        # 下游任何 `str(v)[:10]` 都会截出 `1784043360` 这种假日期（外测脚手架真实踩过：
-        # 材料前缀变成 `[1784043360]`，模型被喂了机器值；连带把『模型编造时间戳』这条归因带偏）。
-        # 结构性根治：在这里给出 `created_at_date`（YYYY-MM-DD），下游不该再自己截字符串。
-        # 取不到合法时间戳时不编造：置 None（下游按缺失处理，不得当今天）。
-        for _e in pack or []:
-            _fm = _e.get("frontmatter") or {}
-            # issue #1005（2026-11-25 使用者裁定）：**时间戳一律按「收到」算**——
-            # 发送时刻对我们不可见，只有「收到这条消息」是能观测到的事实。
-            # `received_at` 由摄取/写入侧带入（缺省不写，老节点回落 created_at，行为不变）。
-            # 这个戳只用于排序与「我们何时知道」；要回答「他什么时候说的」，看正文里
-            # reldate 换算后的括号日期，那里没有就说明原话没提。
-            _ts = _fm.get("received_at") or _fm.get("created_at") or _fm.get("valid_from")
-            _d = None
-            if _ts is not None:
-                try:
-                    _d = time.strftime("%Y-%m-%d", time.localtime(float(_ts)))
-                except (TypeError, ValueError, OSError):
-                    _d = None
-            _e["created_at_date"] = _d
-            # 【2026-11-12 使用者裁定】相对日期**确定性地**补绝对日期，且内联在正文里：
-            # 外测判官原文：视图节给了绝对日期，模型仍照抄「周一/昨天」⇒ 平行章节被忽略，
-            # 只有正文内联标注才会被读到。锚点取本条的陈述时刻（created_at），不是今天。
-            try:
-                _e["content_dated"] = reldate.annotate(_e.get("content") or "", _ts)
-            except Exception:            # noqa: BLE001 —— 标注失败不拖崩装包，退化为原文
-                _e["content_dated"] = _e.get("content")
         # 【情景层 v0.1 / 档1 验收主因】资料卡配额：外测实测每题 pack 里挤进 16–30 张 profile 卡，
         # 把 30 条名额吃光，**正确的那张反而被挤掉**（这是档 1 未涨分的第一机制，比错名更普遍）。
         # 故对 profile-* 单独设上限（缺省 3，`MDCG_PROFILE_CARDS` 可调），按已有 score 取前 N。
@@ -3597,14 +3786,19 @@ class MdCGOS(MdCG):
             # 【外测 ③ 回退 4→2】配额不能把「score 最高的那张」也按类型筛掉：
             # 给 1 个豁免位，其余再按类型优先补足。
             _by_score = sorted(_profs, key=lambda x: -(float(x[1].get("score") or 0.0)))
-            if _by_score:
+            if _by_score and _prof_cap > 0:
                 _keep.add(_by_score[0][0])
             for _i, _e in sorted(_profs, key=_rank):
                 if len(_keep) >= _prof_cap:
                     break
                 _keep.add(_i)
-            pack = [e for i, e in enumerate(pack)
-                    if i in _keep or not str(e.get("id") or "").startswith("profile-")]
+            _kept_pack = []
+            for i, e in enumerate(pack):
+                if i in _keep or not str(e.get("id") or "").startswith("profile-"):
+                    _kept_pack.append(e)
+                else:
+                    used = max(0, used - int(e.get("tokens") or 0))
+            pack = _kept_pack
         # ===== issue #1005 二次修正：槽位卡「配额外增量追加」=====
         # 测评端带卡复测（2026-11-24）：槽位卡若进候选池参与名额竞争，救回 3 题、赔掉 17 题
         # （P17-CASE-025 四道全灭）——它挤掉了原本靠原话轮次拿到的证据。
@@ -3640,12 +3834,6 @@ class MdCGOS(MdCG):
                     slot_cards_added += 1
         except Exception:            # noqa: BLE001 —— 卡注入面绝不拖崩装包
             slot_cards_added = 0
-        timeline = self._pack_timeline(pack)
-        # 【2026-11-11 外测第二阶段】实测「原文+timeline」B 类 19 题稳定通过 2→15；
-        # 「只给 timeline」仍达 14 ⇒ 信息大半在序列里。剩下的 4 题属「改期终态 / 多要素合成」，
-        # 需要**按主题归并**的序列（不是全表一张）。这里用已有字段做廉价归并：
-        # 优先 frontmatter.bucket（条件桶 cond_<topic>_<hash> 天然是主题轴），其次首个 tag。
-        timeline_groups = self._pack_timeline_groups(pack)
         # ===== issue #1005 ①②：随包下发判读合同 + 如实报覆盖缺口 =====
         # ① 合同计入预算（不从预算外额外送）：按合同自身 token 数从**尾部**（最低分）
         #    裁掉等量条目，保证「材料 + 合同」总量不超 budget_tokens。
@@ -3653,7 +3841,6 @@ class MdCGOS(MdCG):
         #    未认证 ≠ 错，只表示「调用方该自己判断材料够不够」。
         policy_text, coverage_gaps, coverage_certified, miss_slots = "", [], True, []
         try:
-            from . import coverage as _coverage
             from . import reading_policy as _policy
             policy_text = _policy.payload()
             if policy_text:
@@ -3678,11 +3865,18 @@ class MdCGOS(MdCG):
                         policy_text = ""
                     else:
                         used += _ptok
-            # ===== issue #1005 ③ 修正：raw 保底只在「原话缺失」时补位 =====
-            # 位置很关键：必须放在**所有裁剪之后**（尤其是给判读合同腾预算那一段，它从尾部
-            # 按最低分裁条目）。第一版放在裁剪之前，实测 pack 里 3 条原话被随后裁到只剩 1 条，
-            # 而检查早已跑完 ⇒ 配额形同虚设（调试读数：检查时 raw_cnt=3，最终 pack 只剩 1 条）。
-            _raw_min2 = max(0, int(os.environ.get("MDCG_RAW_MIN", "2") or 0))
+        except Exception:            # noqa: BLE001 —— 合同面不拖崩装包
+            policy_text = ""
+        # ===== issue #1005 ③ 修正：raw 保底只在「原话缺失」时补位 =====
+        # 位置很关键：必须放在**所有裁剪之后**（尤其是给判读合同腾预算那一段，它从尾部
+        # 按最低分裁条目）。严守 budget_tokens 硬上限：先腾派生位（必要时按
+        # max_item_tokens 摘录），仍装不下则原子回滚已腾条目，绝不超预算。
+        try:
+            from . import coverage as _coverage
+            try:
+                _raw_min2 = max(0, int(os.environ.get("MDCG_RAW_MIN", "2") or 0))
+            except ValueError:
+                _raw_min2 = 2
             if _raw_min2 and pack:
                 _raw_cnt2 = sum(1 for e in pack if not _coverage.is_derived(e))
                 if _raw_cnt2 < _raw_min2:
@@ -3690,45 +3884,124 @@ class MdCGOS(MdCG):
                     for _n2, _sc2, _q2, _pv2 in items:
                         if _raw_cnt2 >= _raw_min2:
                             break
-                        if _n2.get("id") in _have2 or _coverage.is_derived(_n2):
+                        _nid2 = _n2.get("id")
+                        if _nid2 in _have2 or _coverage.is_derived(_n2):
                             continue
                         _txt2 = str(_n2.get("content") or "")
-                        _t22 = est_tokens(self.card_of(_n2, _txt2)) if card_mode else est_tokens(_txt2)
+                        _content2 = self.card_of(_n2, _txt2) if card_mode else _txt2
+                        _t22 = est_tokens(_content2)
                         if _t22 <= 0:
                             continue
+                        _evicted = []
+                        _trunc2 = False
+                        _excerpt2 = None
                         if used + _t22 > budget_tokens:
-                            _victim2 = None
-                            for _i2 in range(len(pack) - 1, -1, -1):
-                                if _coverage.is_derived(pack[_i2]):
-                                    _victim2 = _i2
-                                    break
-                            if _victim2 is None:
-                                break
-                            used -= int(pack[_victim2].get("tokens") or 0)
-                            del pack[_victim2]
+                            _derived_toks = sum(
+                                int(e.get("tokens") or 0) for e in pack
+                                if _coverage.is_derived(e))
+                            _can_fit_full = (used - _derived_toks + _t22 <= budget_tokens)
+                            if _can_fit_full:
+                                while used + _t22 > budget_tokens:
+                                    _victim2 = None
+                                    for _i2 in range(len(pack) - 1, -1, -1):
+                                        if _coverage.is_derived(pack[_i2]):
+                                            _victim2 = _i2
+                                            break
+                                    if _victim2 is None:
+                                        break
+                                    _v_item = pack.pop(_victim2)
+                                    _evicted.append((_victim2, _v_item))
+                                    used -= int(_v_item.get("tokens") or 0)
+                            elif not max_item_tokens:
+                                continue
+                            else:
+                                while budget_tokens - used < max_item_tokens:
+                                    _victim2 = None
+                                    for _i2 in range(len(pack) - 1, -1, -1):
+                                        if _coverage.is_derived(pack[_i2]):
+                                            _victim2 = _i2
+                                            break
+                                    if _victim2 is None:
+                                        break
+                                    _v_item = pack.pop(_victim2)
+                                    _evicted.append((_victim2, _v_item))
+                                    used -= int(_v_item.get("tokens") or 0)
+                            if used + _t22 > budget_tokens:
+                                _room2 = budget_tokens - used
+                                if max_item_tokens and _room2 >= min_excerpt:
+                                    _keep2 = min(max_item_tokens, _room2)
+                                    if excerpt_strategy == "query":
+                                        from .query_excerpt import select
+                                        _excerpt2 = select(_content2, query, _keep2)
+                                        _content2 = _excerpt2["content"]
+                                    else:
+                                        _content2 = excerpt_tokens(_content2, _keep2)
+                                    _t22 = est_tokens(_content2)
+                                    _trunc2 = True
+                            if _t22 <= 0 or used + _t22 > budget_tokens:
+                                for _v_idx, _v_item in reversed(_evicted):
+                                    pack.insert(_v_idx, _v_item)
+                                    used += int(_v_item.get("tokens") or 0)
+                                continue
                         _fm22 = _n2.get("frontmatter") or {}
-                        pack.append({"id": _n2.get("id"), "score": _sc2,
-                                     "state": (_q2 or {}).get("state"),
-                                     "tokens": _t22,
-                                     "content": self.card_of(_n2, _txt2) if card_mode else _txt2,
-                                     "frontmatter": _fm22,
-                                     "provenance": _pv2 or [],
-                                     "metadata": {"state": (_q2 or {}).get("state"),
-                                                  "reason": (_q2 or {}).get("reason"),
-                                                  "raw_quota": True}})
+                        _entry2 = {"id": _nid2, "score": _sc2,
+                                   "state": (_q2 or {}).get("state"),
+                                   "tokens": _t22,
+                                   "content": _content2,
+                                   "frontmatter": _fm22,
+                                   "provenance": _pv2 or [],
+                                   "metadata": {"state": (_q2 or {}).get("state"),
+                                                "reason": (_q2 or {}).get("reason"),
+                                                "raw_quota": True}}
+                        if card_mode:
+                            _entry2["card"] = True
+                        if _trunc2:
+                            _entry2["truncated"] = True
+                        if _excerpt2 is not None:
+                            _entry2["excerpt"] = {
+                                _ek: _ev for _ek, _ev in _excerpt2.items()
+                                if _ek != "content"}
+                        pack.append(_entry2)
                         used += _t22
+                        _have2.add(_nid2)
                         _raw_cnt2 += 1
                         raw_min_applied += 1
+        except Exception:            # noqa: BLE001 —— raw 保底不拖崩装包
+            pass
+        # 【2026-11-12 外测】对**终态 pack**（含主装包 / bucket_scope / slot_cards / raw_min）
+        # 统一补 `created_at_date`（YYYY-MM-DD）与 `content_dated`（相对日期内联换算）。
+        for _e in pack or []:
+            _fm = _e.get("frontmatter") or {}
+            _ts = self._entry_timestamp(_fm)
+            _d = None
+            if _ts is not None:
+                try:
+                    _d = time.strftime("%Y-%m-%d", time.localtime(_ts))
+                except (TypeError, ValueError, OSError, OverflowError):
+                    _d = None
+            _e["created_at_date"] = _d
+            try:
+                _e["content_dated"] = reldate.annotate(_e.get("content") or "", _ts)
+            except Exception:            # noqa: BLE001 —— 标注失败不拖崩装包，退化为原文
+                _e["content_dated"] = _e.get("content")
+        # ===== 读取策略改造 · A 项：跨轮状态聚合（对终态 pack 生成，避免与裁剪/补位脱节）=====
+        aggregates = []
+        try:
+            if int(os.environ.get("MDCG_TOPIC_AGG", "1")) > 0 and len(pack) >= 2:
+                aggregates = self._topic_aggregates(pack, query)
+        except Exception:            # noqa: BLE001 —— 聚合面不拖崩装包
+            aggregates = []
+        timeline = self._pack_timeline(pack)
+        timeline_groups = self._pack_timeline_groups(pack)
+        try:
+            from . import coverage as _coverage
             coverage_gaps, coverage_certified = _coverage.gaps(
                 pack, skipped, used, budget_tokens, query=query,
                 baseline=1.0 / (RRF_K + 1))
             # issue #1005（2026-11-24）：槽位级「这项没材料」——与 coverage_gaps 分开报。
-            # 实测 27/27 道真实失败题 coverage_certified 都是 True；现有 anchor_missing 要求
-            # 「无词面命中 且 分数贴基准」，而真实失败是「有少量重合、但要素缺失」，故从不触发。
-            # 这里只做弱信号：报「哪一项没证据」，不擅自动认证位。
             miss_slots = _coverage.slot_gaps(pack, query)
         except Exception:            # noqa: BLE001 —— 判读面不拖崩装包
-            policy_text, coverage_gaps, coverage_certified, miss_slots = "", [], True, []
+            coverage_gaps, coverage_certified, miss_slots = [], True, []
         if isinstance(meta, dict):
             # issue #1005 ③：raw 保底是否真的动手（0 = 队列前段已是原话/无原话，未改序）
             meta["raw_min_applied"] = raw_min_applied
@@ -3764,12 +4037,12 @@ class MdCGOS(MdCG):
         for e in pack or []:
             fm = e.get("frontmatter") or {}
             # issue #1005（2026-11-25）：时间戳一律按「收到」算（同 pack 渲染口径）
-            ts = fm.get("received_at") or fm.get("created_at") or fm.get("valid_from")
+            ts = self._entry_timestamp(fm)
             date = ""
             if ts is not None:
                 try:
-                    date = time.strftime("%Y-%m-%d", time.localtime(float(ts)))
-                except (TypeError, ValueError, OSError):
+                    date = time.strftime("%Y-%m-%d", time.localtime(ts))
+                except (TypeError, ValueError, OSError, OverflowError):
                     date = ""
             head = ""
             for line in str(e.get("content") or "").splitlines():
@@ -3806,7 +4079,7 @@ class MdCGOS(MdCG):
     from .coverage import SLOT_TRIGGERS as _SLOT_TRIGGERS
 
     # 生效条件：无参；返回自述轮次节点（写时登记的小索引，limit 控制注入量）
-    def _selfstmt_nodes(self, limit=None):
+    def _selfstmt_nodes(self, limit=None, visible_ids=None):
         """自述轮次注入：零模型、与题目无关（外测实证 12.8%→35.9% 的那条规则）。
 
         写时登记、读时 load 小索引 —— 不做每查询全库扫（2k 节点 ≈ 2s 不可接受）。
@@ -3835,6 +4108,8 @@ class MdCGOS(MdCG):
         out, seen = [], set()
         for _d, _p, node in scored:
             nid = str(node.get("id") or "")
+            if visible_ids is not None and nid not in visible_ids:
+                continue
             if len(out) >= limit:
                 break
             if nid in seen:
@@ -3844,45 +4119,282 @@ class MdCGOS(MdCG):
         return out
 
     # 生效条件：cards 为已注入的资料卡候选；返回其事实行里「来源 <id>」指向的源节点
-    def _profile_source_nodes(self, cards, limit=4):
-        """资料卡的**源轮次**注入：卡给属性、源轮次给原句（外测：34/39 值缺的是原句轮次）。
+    def _profile_catalog(self, visible_ids=None):
+        # role/person 是不同来源的树卡；不按同一显示名推定为同一身份。
+        # 同名对应多个 distinct node_id、别名指针冲突时交给分类器 fail-closed。
+        raw = {"role": {}, "person": {}, "place": {}, "objects": {}}
+        source_to_cards = {}
+        import re as _re
+        visible = None if visible_ids is None else {str(x) for x in visible_ids}
+        for nid, rec in list(((self.index or {}).get("nodes") or {}).items()):
+            sid = str(nid or "")
+            if not sid.startswith("profile-") or (visible is not None and sid not in visible):
+                continue
+            for tag in (rec or {}).get("tags") or ():
+                tag = str(tag)
+                for kind in ("role", "person", "place", "obj"):
+                    prefix = kind + ":"
+                    if tag.startswith(prefix) and tag[len(prefix):]:
+                        name = tag[len(prefix):]
+                        key = "objects" if kind == "obj" else kind
+                        raw[key].setdefault(name, []).append(sid)
+            card = self.get(sid) or {}
+            for source_id in _re.findall(r"（来源\s*([^）\s]+)\s*）", str(card.get("content") or "")):
+                source_to_cards.setdefault(str(source_id), set()).add(sid)
+        out = {"profile": {}, "role": {}, "person": {}, "self_role": {},
+               "place": {}, "objects": {}}
+        for name in set(raw["role"]) | set(raw["person"]):
+            ids = sorted(set(raw["role"].get(name, []) + raw["person"].get(name, [])))
+            if ids:
+                out["profile"][name] = tuple(ids)
+            role_ids = tuple(sorted(set(raw["role"].get(name, []))))
+            person_ids = tuple(sorted(set(raw["person"].get(name, []))))
+            if role_ids:
+                out["role"][name] = role_ids
+            if person_ids:
+                out["person"][name] = person_ids
+        for name, ids in raw["place"].items():
+            out["place"][name] = tuple(sorted(set(ids)))
+            out["profile"][name] = tuple(sorted(set(out["profile"].get(name, ()) + tuple(ids))))
+        for name, ids in raw["objects"].items():
+            out["objects"][name] = tuple(sorted(set(ids)))
+        # 只解析已确认别名；从全量 append-only 记录聚合，避免 quick_index 的覆盖写丢歧义。
+        try:
+            from . import entities as _entities
+            idx = _entities.quick_index(self.root)
+            alias_entities = {}
+            for row in _entities._load(self.root, _entities.F_ALIAS):
+                if not row.get("confirmed_by"):
+                    continue
+                surface = str(row.get("surface") or "").strip()
+                entity_id = str(row.get("entity_id") or "")
+                if not surface or not entity_id:
+                    continue
+                alias_entities.setdefault(surface, set()).add(entity_id)
+            for surface, entity_ids in alias_entities.items():
+                linked = set()
+                for entity_id in entity_ids:
+                    for ptr in (idx.get("pointers") or {}).get(entity_id, ()):
+                        source_id = str(ptr.get("node_id") or "")
+                        linked.update(source_to_cards.get(source_id, ()))
+                if linked:
+                    out["profile"][surface] = tuple(sorted(
+                        set(out["profile"].get(surface, ())) | linked))
+        except Exception:
+            pass
+        # 自指只允许显式配置的 user role；多角色目录不应导致“我”绑定到任意人。
+        user_name = str(os.environ.get("MDCG_ROLE_USER") or "").strip()
+        if user_name and out["role"].get(user_name):
+            out["self_role"][user_name] = out["role"][user_name]
+        return out
 
-        卡正文事实行形如 `- 2026-05-12 | 文本（来源 n1）`；抽出 n1 即源节点 id。
-        只注入已存在的节点；去重；受 limit 约束（防淹没）。
+
+
+    def _profile_visible_ids(self, *, session=None, branch=None, layer=None, roles=None,
+                             view=None, validity=None, start_time=None, end_time=None,
+                             start_operator=None, end_operator=None, time_axis=None,
+                             include_work=False, now=None, eligible_fn=None):
+        try:
+            entries = self._candidates(layer=layer, roles=roles, include_work=include_work,
+                                       session=session, branch=branch, validity=validity,
+                                       start_time=start_time, end_time=end_time,
+                                       start_operator=start_operator, end_operator=end_operator,
+                                       time_axis=time_axis, view=view)
+        except Exception:
+            return set()
+        out = set()
+        for e in entries:
+            nid = e.get("id")
+            if not nid:
+                path = str(e.get("path") or "")
+                nid = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+                if nid.endswith(".md"):
+                    nid = nid[:-3]
+            if nid:
+                sid = str(nid)
+                node = self.get(sid)
+                if not node:
+                    continue
+                if eligible_fn is not None and not eligible_fn(node):
+                    continue
+                out.add(sid)
+        return out
+
+    # 生效条件：cards 为资料卡候选；严格模式只返回可见原文节点且资料卡片段可唯一回指。
+
+
+    def _profile_source_nodes(self, cards, limit=4, visible_ids=None, *, query=None,
+                              classification=None):
+        """资料卡只导航，原始可见 node_id 才能作为人物证据。
+
+        严格模式由 visible_ids/classification 启用：必须同范围可见、非派生，
+        且资料卡的截取事实片段在原文中唯一出现；按查询事件/关系/名词/属性关联。
+        旧调用不传严格参数时保留原有补位行为。
         """
         if not cards:
             return []
         import re as _re
-        out, seen = [], set()
-        for node, *_rest in cards:
-            body = (node or {}).get("content") or ""
-            for nid in _re.findall(r"（来源\s*([^）\s]+)\s*）", body):
-                if nid in seen or len(out) >= limit:
+        strict = classification is not None
+        if not strict:
+            out, seen = [], set()
+            for node, *_rest in cards:
+                body = (node or {}).get("content") or ""
+                for nid in _re.findall(r"（来源\s*([^）\s]+)\s*）", body):
+                    if nid in seen or len(out) >= limit:
+                        continue
+                    seen.add(nid)
+                    source = self.get(nid)
+                    if source:
+                        out.append((source, 0.9, {"path": "profile_source", "source_id": nid}, "profile_source"))
+                        if len(out) >= limit:
+                            return out
+            return out
+        rows, seen = [], set()
+        cls = classification or {}
+        q = str(query or "")
+        q_compact = _re.sub(r"\s+", "", q).casefold()
+        event_terms = tuple(str(x) for x in cls.get("event_hits") or ())
+        relation_terms = tuple(str(x) for x in cls.get("relation_hits") or ())
+        object_terms = tuple(str(x) for x in cls.get("object_hits") or ())
+        person_terms = tuple(str(x) for x in cls.get("person_hits") or ())
+        required_terms = event_terms + relation_terms + object_terms
+        slot_terms = []
+        if strict and q:
+            try:
+                from . import coverage as _coverage
+                for slot, triggers, _kind in _coverage.SLOT_TRIGGERS:
+                    if any(str(t) in q for t in triggers):
+                        slot_terms.extend(_coverage.ATTR_EVIDENCE.get(slot, ()))
+            except Exception:
+                slot_terms = []
+        ordinal = 0
+        for card, *_rest in cards:
+            body = str((card or {}).get("content") or "")
+            pat = r"(?m)^\s*-\s*[^|\n]+\|\s*(.*?)（来源\s*([^）\s]+)\s*）\s*$"
+            for m in _re.finditer(pat, body):
+                snippet, nid = m.group(1).strip(), str(m.group(2))
+                ordinal += 1
+                if nid in seen or nid.startswith("profile-"):
                     continue
-                seen.add(nid)
+                if visible_ids is not None and nid not in visible_ids:
+                    continue
                 src = self.get(nid)
-                if src:
-                    out.append((src, 0.9, {"path": "profile_source"}, "profile_source"))
-        return out
+                if not src or str(src.get("id") or "").startswith("profile-"):
+                    continue
+                score = 0
+                if strict:
+                    from . import coverage as _coverage
+                    fm = src.get("frontmatter") or {}
+                    if _coverage.is_derived({"id": nid, "frontmatter": fm,
+                                             "metadata": src.get("metadata") or {}}):
+                        continue
+                    src_compact = _re.sub(r"\s+", "", str(src.get("content") or "")).casefold()
+                    snip_compact = _re.sub(r"\s+", "", snippet).casefold()
+                    if len(snip_compact) < 6 or src_compact.count(snip_compact) != 1:
+                        continue
+                    for term in person_terms:
+                        if term.casefold() in snip_compact:
+                            score += 3
+                    for terms in (event_terms, relation_terms, object_terms, tuple(slot_terms)):
+                        if any(str(t).casefold() in snip_compact for t in terms if str(t)):
+                            score += 2
+                    if required_terms or slot_terms:
+                        if score <= 0:
+                            continue
+                    elif score <= 0 and q_compact and q_compact not in snip_compact:
+                        continue
+                rows.append((score, ordinal, src, nid))
+                seen.add(nid)
+        rows.sort(key=lambda x: (-x[0], x[1]))
+        return [(src, 0.9 + min(0.08, score * 0.01),
+                 {"path": "profile_source", "source_id": nid,
+                  "span_validated": bool(strict)}, "profile_source")
+                for score, _ord, src, nid in rows[:max(0, int(limit))]]
 
     # 生效条件：query 非空；返回按实体标签命中的资料卡候选 [(node, score, qual, prov)]
-    def _profile_candidates(self, query, limit=6):
-        """按**实体标签**直取资料卡（外测实证：search 能排第 1，recall 候选集却没有）。
 
-        判据：卡的 tags 含 `person:` / `role:` / `place:` 前缀，且该实体名出现在 query 里。
-        不走词法切词——长句在 lexical 里可能只剩 1 个词，卡就进不来。
+
+    def _profile_candidates(self, query, limit=6, *, classification=None, session=None,
+                            branch=None, layer=None, roles=None, view=None, validity=None,
+                            start_time=None, end_time=None, start_operator=None,
+                            end_operator=None, time_axis=None, allowed_profile_ids=None,
+                            scope_visible_ids=None):
+        """资料卡候选。
+
+        classification 非空时进入人物增强的严格路径：必须通过 profile_assist，
+        卡和源节点均按 _candidates 的可见性过滤；classification 为空时保留旧
+        槽位/标签行为，兼容历史直接调用与现有守卫。
         """
+
         q = str(query or "")
         if not q:
             return []
         out = []
+        _scope_visible_ids = scope_visible_ids
+        if classification is not None and _scope_visible_ids is None and any(x is not None for x in (
+                session, branch, layer, roles, view, validity, start_time,
+                end_time, start_operator, end_operator, time_axis)):
+            _scope_visible_ids = self._profile_visible_ids(
+                session=session, branch=branch, layer=layer, roles=roles, view=view,
+                validity=validity, start_time=start_time, end_time=end_time,
+                start_operator=start_operator, end_operator=end_operator,
+                time_axis=time_axis)
+        if classification is not None:
+            # 严格人物路径：分类失败、歧义或不可见资料卡一律回退普通召回。
+            if str((classification or {}).get("route") or "") != "profile_assist" or \
+                    bool((classification or {}).get("ambiguous")):
+                return []
+            visible_ids = (_scope_visible_ids if _scope_visible_ids is not None else
+                           self._profile_visible_ids(
+                               session=session, branch=branch, layer=layer, roles=roles, view=view,
+                               validity=validity, start_time=start_time, end_time=end_time,
+                               start_operator=start_operator, end_operator=end_operator,
+                               time_axis=time_axis))
+            allowed = {str(x) for x in (allowed_profile_ids or ()) if str(x)}
+            if not allowed:
+                allowed = {str(x) for x in (classification or {}).get("profile_ids") or () if str(x)}
+                allowed.update(str(x) for x in (classification or {}).get("place_ids") or () if str(x))
+            nodes = list(((self.index or {}).get("nodes") or {}).items())
+            event_terms = tuple(str(x) for x in (classification or {}).get("event_hits") or ())
+            person_terms = tuple(str(x) for x in (classification or {}).get("person_hits") or ())
+            q_lower = q.casefold()
+            for nid, rec in nodes:
+                sid = str(nid or "")
+                if not sid.startswith("profile-") or sid not in visible_ids:
+                    continue
+                kind = sid.split("-", 2)[1] if len(sid.split("-", 2)) >= 3 else ""
+                tags = [str(x) for x in (rec or {}).get("tags") or ()]
+                is_allowed = sid in allowed
+                # 事件卡只作导航：日期/人物词面命中时可加入，但不改变源节点时点。
+                if kind == "event" and event_terms:
+                    node0 = self.get(sid)
+                    body0 = str((node0 or {}).get("content") or "")
+                    # 事件卡必须同时关联查询人物；事件词本身不能把别人的事件
+                    # 带入人物证据包。日期/事件词只作导航，不替代 source record time。
+                    person_link = any(t.casefold() in body0.casefold() for t in person_terms)
+                    event_link = any(t.casefold() in q_lower for t in tags if t.startswith("event:"))
+                    event_link = event_link or any(t.casefold() in body0.casefold() for t in event_terms)
+                    is_allowed = is_allowed or (person_link and event_link)
+                if not is_allowed:
+                    continue
+                node = self.get(sid)
+                if node:
+                    out.append((node, 1.0, {"path": "profile_assist",
+                                             "navigation_only": True,
+                                             "profile_id": sid},
+                                "profile_assist"))
+                if len(out) >= max(1, int(limit)):
+                    break
+            return out
         # 【外测 2026-11-12】16/19 题是**第一人称提问**（「我全名咋写 / 多大来着 / 我住哪个城市」），
         # query 里没有实体名 ⇒ 按字面匹配永远命中不了。语言上「我」就指向 speaker，
         # 故：query 含自指且配置了 MDCG_ROLE_USER 时，优先注入该角色卡（确定性，不猜）。
         import os as _os
         _me = (_os.environ.get("MDCG_ROLE_USER") or "").strip()
         if _me and any(w in q for w in ("我", "咱", "本人")):
-            _self_node = self.get("profile-role-" + _me)
+            _self_id = "profile-role-" + _me
+            _self_node = (self.get(_self_id) if _scope_visible_ids is None
+                          or _self_id in _scope_visible_ids else None)
             if _self_node:
                 out.append((_self_node, 1.0, {"path": "profile_self"}, "profile_self"))
         # issue #1005：**槽位触发**——命中槽位词即注入对应种类的卡，绕过分类配额。
@@ -3894,6 +4406,8 @@ class MdCGOS(MdCG):
             _have_ids = {str(n.get("id") or "") for n, *_r in out}
             for nid, rec in list(((self.index or {}).get("nodes") or {}).items()):
                 if not str(nid).startswith("profile-"):
+                    continue
+                if _scope_visible_ids is not None and str(nid) not in _scope_visible_ids:
                     continue
                 _parts = str(nid).split("-", 2)
                 _kind = _parts[1] if len(_parts) >= 3 else ""
@@ -3913,6 +4427,8 @@ class MdCGOS(MdCG):
         # G1a：从 cg.index 取回的 nodes 必须**先取快照**（并发写会 dictionary changed size）。
         for nid, rec in list(((self.index or {}).get("nodes") or {}).items()):
             if not str(nid).startswith("profile-"):
+                continue
+            if _scope_visible_ids is not None and str(nid) not in _scope_visible_ids:
                 continue
             _parts = str(nid).split("-", 2)
             _kind = _parts[1] if len(_parts) >= 3 else ""
@@ -3940,6 +4456,8 @@ class MdCGOS(MdCG):
         return out
 
     # 生效条件：pack 为 recall 装好的条目列表；返回按 created_at **升序**的时间线 [{"date","id","head"}]
+
+
     def _pack_timeline(self, pack):
         """把装好的条目压成「日期 | 事件首句」时间线（issue：模型无法从片段做时序归纳）。
 
@@ -3953,12 +4471,12 @@ class MdCGOS(MdCG):
         for e in pack or []:
             fm = e.get("frontmatter") or {}
             # issue #1005（2026-11-25）：时间戳一律按「收到」算（同 pack 渲染口径）
-            ts = fm.get("received_at") or fm.get("created_at") or fm.get("valid_from")
+            ts = self._entry_timestamp(fm)
             date = None
             if ts is not None:
                 try:
-                    date = time.strftime("%Y-%m-%d", time.localtime(float(ts)))
-                except (TypeError, ValueError, OSError):
+                    date = time.strftime("%Y-%m-%d", time.localtime(ts))
+                except (TypeError, ValueError, OSError, OverflowError):
                     date = None
             body = ""
             for line in str(e.get("content") or "").splitlines():
@@ -5581,8 +6099,9 @@ class MdCGOS(MdCG):
                     with open(tp, encoding="utf-8") as f:
                         fm2, c2 = nodefile.loads(f.read())
                     e2 = self._node_entry(tp, tgt["path"].split("/")[0], fm2, c2)
-                    self.index["nodes"][target] = e2
-                    self._dirty[target] = e2
+                    with self._dirty_lock:
+                        self.index["nodes"][target] = e2
+                        self._dirty[target] = e2
                 except OSError:
                     pass    # 单文件重读失败（极罕见）：条目留旧值，下次 rebuild 对账
                 self.flush()
@@ -8302,10 +8821,11 @@ class MdCGSecure(MdCGOS):
 
 # 生效条件：仅当 self.index["nodes"] 中已存在 nid 时，把该条目的 sensitivity 置为 sens 并标记进 self._dirty；nid 不存在则不做任何事、无返回。
     def _index_sensitivity(self, nid, sens):
-        e = self.index["nodes"].get(nid)
-        if e is not None:
-            e["sensitivity"] = sens
-            self._dirty[nid] = e
+        with self._dirty_lock:
+            e = self.index["nodes"].get(nid)
+            if e is not None:
+                e["sensitivity"] = sens
+                self._dirty[nid] = e
 
     # ---------- 写：权限校验 ----------
 
@@ -8547,10 +9067,18 @@ class MdCGSecure(MdCGOS):
             # **必须 pop 而不是 kw.get**：`reviewed_by` 是**写入闸的输入参数**，不是记忆
             # 的元数据。若留在 kw 里，它会经 super().add(**kw) 落进 frontmatter
             # （实测：`test_i50c` 的 B1 逐键对拍报出 `reviewed_by: null` 的白名单外差异）。
-            _reviewers = kw.pop("reviewed_by", None)
+            raw_reviewers = kw.pop("reviewed_by", None)
             # issue #1009 第 5 项：统一证据过滤器（proof ∪ ledger ∪ grant），
             # 直调面与 MCP 面均不得以未签名字符串自证过闸。
-            _reviewers = self._resolve_write_reviewers(node_id, _reviewers, layer)
+            # 覆写要校验新旧两层。单次写入内按层核验一次，一次性复核授权也适用于同层覆写。
+            reviewers_for_layer = None
+            _reviewers = None
+            if raw_reviewers is not None:
+                @lru_cache(maxsize=2)
+                def reviewers_for_layer(target_layer):
+                    return self._resolve_write_reviewers(node_id, raw_reviewers, target_layer)
+
+                _reviewers = reviewers_for_layer(layer)
             self.principal.require_layer_write(layer, sens, reviewers=_reviewers)
             self._attribution(kw, sens)
             # B2（2026-09-30）：`sens` 是归一后的落盘值，`sensitivity` 才是调用方
@@ -8558,7 +9086,8 @@ class MdCGSecure(MdCGOS):
             # 的密级闸据此判「声明 private 而落 internal」这类静默降级；把归一值
             # 当声明传会让闸永远看不出差异（它比的就是同一个值）。
             nid = super().add(node_id, content, layer=layer, sensitivity=sens,
-                              declared_sensitivity=sensitivity, **kw)
+                              declared_sensitivity=sensitivity,
+                              _reviewers_for_layer=reviewers_for_layer, **kw)
             self._index_sensitivity(nid, sens)
             # 【自述轮次登记】写时判一次（与查询无关），供 recall 读时注入。
             # 失败一律吞掉：登记只是加速索引，不能影响写入成败。
@@ -8676,8 +9205,10 @@ class MdCGSecure(MdCGOS):
             # mark_dependents 把任意层依赖者置 doubted。三态同为「对被验证
             # 内容的写」，同一闸口一起接上。
             self._maybe_reload_index()
-            e = ((self.index.get("nodes") or {}).get(node_id)
-                 or (getattr(self, "_dirty", None) or {}).get(node_id))
+            e = (self.index.get("nodes") or {}).get(node_id)
+            if e is None:
+                with self._dirty_lock:
+                    e = (getattr(self, "_dirty", None) or {}).get(node_id)
             if e:
                 protect.require_layer(
                     self, node_id, layer=e.get("layer"),
@@ -8971,16 +9502,21 @@ class MdCGSecure(MdCGOS):
             kw.get("start_time"), kw.get("end_time"), kw.get("start_operator"),
             kw.get("end_operator"), kw.get("time_axis"))
         keep = []
+        dropped_ids = set()
         for r in res:
-            e = self.index["nodes"].get(r[0]["id"], r[0])
+            nid = r[0]["id"]
+            e = self.index["nodes"].get(nid, r[0])
             if not self._readable(e, session=session):
+                dropped_ids.add(nid)
                 continue
             # 会话归属兜底已并入 _readable（session 传参）：共享档跨会话可见、
             # 绑定档（private/secret）按归属会话判定（图扩展绕过 _candidates
             # 的串台路径由它一并挡住，与 validity/view 同层兜底）。
             if view is not None and not roleviews.matches(e, view):
+                dropped_ids.add(nid)
                 continue
             if validity and trust.is_expired(e, now=now):
+                dropped_ids.add(nid)
                 continue
             if _en_t:
                 _m, _miss = trust.window_matches_node(
@@ -8989,10 +9525,53 @@ class MdCGSecure(MdCGOS):
                     kw.get("start_operator"), kw.get("end_operator"))
                 if _miss:
                     if _ax_t == "observed":
+                        dropped_ids.add(nid)
                         continue          # 观察轴 fail-closed（与候选层同策略）
                 elif not _m:
+                    dropped_ids.add(nid)
                     continue
             keep.append(r)
+        if isinstance(meta, dict) and isinstance(meta.get("provenance"), dict):
+            _nodes_idx = self.index.get("nodes") or {}
+            _prov = meta["provenance"]
+
+            def _prov_id_ok(_pid):
+                if _pid in dropped_ids:
+                    return False
+                _pe = _nodes_idx.get(_pid)
+                if _pe is not None and not self._readable(_pe, session=session):
+                    return False
+                return True
+
+            _pruned = False
+            _clean_prov = {}
+            for _pid, _plist in _prov.items():
+                if not _prov_id_ok(_pid):
+                    _pruned = True
+                    continue
+                if isinstance(_plist, list):
+                    _kept_entries = []
+                    for _pitem in _plist:
+                        if isinstance(_pitem, dict) and isinstance(_pitem.get("chain"), list):
+                            if any(not _prov_id_ok(_hop) for _hop in _pitem["chain"]):
+                                _pruned = True
+                                continue
+                        _kept_entries.append(_pitem)
+                    if _kept_entries or not _plist:
+                        _clean_prov[_pid] = _kept_entries
+                else:
+                    _clean_prov[_pid] = _plist
+            if _pruned:
+                meta = dict(meta)
+                meta["provenance"] = _clean_prov
+                _pfp = meta.get("path_fingerprint")
+                if isinstance(_pfp, dict) and isinstance(_pfp.get("paths"), dict):
+                    _pfp2 = dict(_pfp)
+                    _ppaths2 = dict(_pfp["paths"])
+                    if "provenance" in _ppaths2:
+                        _ppaths2["provenance"] = _clean_prov
+                        _pfp2["paths"] = _ppaths2
+                        meta["path_fingerprint"] = _pfp2
         return keep, meta
 
     # ---------- 管理：需 can_admin ----------

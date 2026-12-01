@@ -37,6 +37,7 @@
  *   的**所有写入**（记忆沉淀 / 角色定义 / 对话转录）统一经 `mdcg_remember`。
  */
 
+import { randomUUID } from 'node:crypto'
 import { delimiter } from 'node:path'
 import { LingshuBridge, type McpCallResult } from '../bridge.js'
 import { pythonPathValue, runRoot } from './datapath.js'
@@ -417,13 +418,14 @@ export class MdcgClient {
           id: String(node['id'] ?? it['id'] ?? ''),
           score: Number.isFinite(score) ? score : 0,
           basis: String(fm['verification_basis'] ?? node['verification_basis'] ?? ''),
+          state: String(fm['verification_state'] ?? node['verification_state'] ?? 'unverified'),
           content: String(node['content'] ?? ''),
         }
       })
       .filter((x) => x.id)
       .sort((a, b) => b.score - a.score)
     const best = scored[0]
-    if (best && best.score > 0 && STRONG_BASIS.has(best.basis)) {
+    if (best && best.score > 0 && best.state === 'verified' && STRONG_BASIS.has(best.basis)) {
       return {
         judgment: `采纳：认知图已有强依据节点 ${best.id}（basis=${best.basis}）`,
         best: truncateSafe(stripLoneSurrogates(best.content), 200),   // issue #762
@@ -433,7 +435,7 @@ export class MdcgClient {
     }
     if (best && best.score > 0) {
       return {
-        judgment: `待定：命中节点 ${best.id} 但依据不足（basis=${best.basis || 'unknown'}）`,
+        judgment: `待定：命中节点 ${best.id}（state=${best.state}，basis=${best.basis || 'unknown'}）`,
         best: truncateSafe(stripLoneSurrogates(best.content), 200),   // issue #762
         d_norm: -1,
         record_id: best.id,
@@ -459,11 +461,10 @@ export class MdcgClient {
   /** 角色对话转录落图：layer=contextual，tags=['roleplay','role:<id>','session:<cid>']。 */
   writeTranscript(roleId: string, sessionId: string, who: 'user' | 'assistant',
                   content: string, extra: Record<string, unknown> = {}): Promise<unknown> {
-    const stamp = Date.now()
     // 落层固定 contextual（在 record 白名单内）→ 声明 record 单元。
     return this.writeNode({
       content,
-      node_id: `roleplay_turn_${roleId}_${sessionId}_${stamp}`,
+      node_id: `roleplay_turn_${randomUUID()}`,
       layer: 'contextual',
       tags: ['roleplay', `role:${roleId}`, `session:${sessionId}`, `turn:${who}`],
       importance: 0.4,
